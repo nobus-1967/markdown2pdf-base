@@ -18,14 +18,12 @@ from markdown2pdf_base.converter import (
 
 
 def main() -> None:
-    """Entry point for the ``markdown2pdf-base`` command-line interface.
-
-    Parses command-line arguments (input file, output path, language, page
-    orientation and font overrides), then converts Markdown to PDF. Reads from
-    stdin when no input file is given and stdout is not a TTY.
-    """
+    """Entry point for the ``markdown2pdf-base`` command-line interface."""
     parser = argparse.ArgumentParser(
-        description="Convert Markdown to PDF using markdown2html5-base + pandoc"
+        description=(
+            "Convert Markdown to PDF using markdown2html5-base + pure XeLaTeX "
+            "(no pandoc)"
+        )
     )
     parser.add_argument(
         "-v",
@@ -59,7 +57,10 @@ def main() -> None:
     parser.add_argument(
         "--cjk-font",
         default=None,
-        help=f"CJK font override for the document language (default by language: {DEFAULT_CJK_JP_FONT})",
+        help=(
+            "CJK font override for the document language "
+            f"(default by language: {DEFAULT_CJK_JP_FONT})"
+        ),
     )
     for key in CJK_FONT_KEYS:
         parser.add_argument(
@@ -113,7 +114,7 @@ def main() -> None:
     else:
         md_text = sys.stdin.read()
         pdf_bytes = convert(md_text, None, **kwargs)
-        sys.stdout.buffer.write(pdf_bytes)
+        sys.stdout.buffer.write(pdf_bytes or b"")
 
 
 if __name__ == "__main__":
