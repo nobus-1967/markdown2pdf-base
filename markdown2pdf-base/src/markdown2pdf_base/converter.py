@@ -1,21 +1,30 @@
-"""Convert Markdown to PDF via markdown2html5-base and pure XeLaTeX."""
+"""Convert Markdown to PDF via markdown2html5-base and pandoc/xelatex.
+
+This module bridges the HTML produced by :mod:`markdown2html5_base` to a PDF
+built by pandoc using the xelatex engine. It applies font selection, a bespoke
+Lua filter and LaTeX preamble to faithfully reproduce the HTML layout
+(headings, tables, code blocks, ruby annotations, per-language CJK fonts and
+``<figure>``/``<figcaption>`` images) in the generated PDF.
+"""
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from html import unescape
 from html.parser import HTMLParser
 from string import Template
 from typing import Any, Final
-from urllib.parse import unquote
 
 from markdown2html5_base import MarkdownToHTML
+
+# ===========================================================================
+# Font Constants
+# ===========================================================================
 
 DEFAULT_MAIN_FONT: Final[str] = "Noto Serif"
 DEFAULT_HEAD_FONT: Final[str] = "Noto Sans"
@@ -36,16 +45,19 @@ DEFAULT_CJK_MONO_KR_FONT: Final[str] = "Noto Sans Mono CJK KR"
 
 CJK_FONT_KEYS: Final[tuple[str, ...]] = ("ja", "cn", "tw", "hk", "kr")
 
+# ===========================================================================
+# Page Layout Constants
+# ===========================================================================
 
+# Accepted values of the `page_layout` argument, portrait first because it is the
+# default and therefore the one the argument-free code path uses.
 PAGE_LAYOUTS: Final[tuple[str, ...]] = ("portrait", "landscape")
 
 DEFAULT_PAGE_LAYOUT: Final[str] = "portrait"
 
-
+# The margin is set once for both orientations, so switching the orientation
+# changes nothing else about the text block but its width and height.
 PAGE_MARGIN_MM: Final[str] = "25.4mm"
-
-
-PAGE_PAPER_FORMAT: Final[str] = "a4paper"
 
 CJK_DEFAULT_FONTS: Final[Mapping[str, str]] = {
     "ja": DEFAULT_CJK_JP_FONT,
@@ -61,23 +73,6 @@ CJK_DEFAULT_MONO_FONTS: Final[Mapping[str, str]] = {
     "tw": DEFAULT_CJK_MONO_ZH_TW_FONT,
     "hk": DEFAULT_CJK_MONO_ZH_HK_FONT,
     "kr": DEFAULT_CJK_MONO_KR_FONT,
-}
-
-
-CJK_FONT_MACROS: Final[Mapping[str, str]] = {
-    "ja": "cjkja",
-    "cn": "cjkcn",
-    "tw": "cjktw",
-    "hk": "cjkhk",
-    "kr": "cjkkr",
-}
-
-CJK_MONO_FONT_MACROS: Final[Mapping[str, str]] = {
-    "ja": "cjkmja",
-    "cn": "cjkmcn",
-    "tw": "cjkmtw",
-    "hk": "cjkmhk",
-    "kr": "cjkmkr",
 }
 
 
@@ -128,15 +123,70 @@ class DocumentMetadata:
         )
 
 
+# ===========================================================================
+# Static Templates & String Assemblers (CSS & LaTeX Preamble)
+# ===========================================================================
+
+_CSS_TEMPLATE: Final[Template] = Template("""
+    body { padding: 20px; font-family: "$main", "Liberation Serif", "Times New Roman", Times, serif; font-size: 18px; line-height: 1.4; color: #000000; background-color: #ffffff; }
+    h1 { margin-top: 1.2em; margin-bottom: 0.6em; font-family: "$head", "Liberation Sans", Arial, sans-serif; font-weight: bold; font-size: 32px; hyphens: auto; word-break: normal; overflow-wrap: break-word; text-wrap: balance; }
+    h2 { margin-top: 1.2em; margin-bottom: 0.6em; font-family: "$head", "Liberation Sans", Arial, sans-serif; font-weight: bold; font-size: 28px; hyphens: auto; word-break: normal; overflow-wrap: break-word; text-wrap: balance; }
+    h3 { margin-top: 1.2em; margin-bottom: 0.6em; font-family: "$head", "Liberation Sans", Arial, sans-serif; font-weight: bold; font-size: 24px; hyphens: auto; word-break: normal; overflow-wrap: break-word; text-wrap: balance; }
+    h4 { margin-top: 1.2em; margin-bottom: 0.6em; font-family: "$head", "Liberation Sans", Arial, sans-serif; font-weight: bold; font-size: 20px; hyphens: auto; word-break: normal; overflow-wrap: break-word; text-wrap: balance; }
+    h5 { margin-top: 1.2em; margin-bottom: 0.6em; font-family: "$head", "Liberation Sans", Arial, sans-serif; font-weight: bold; font-size: 18px; hyphens: auto; word-break: normal; overflow-wrap: break-word; text-wrap: balance; }
+    h6 { margin-top: 1.2em; margin-bottom: 0.6em; font-family: "$head", "Liberation Sans", Arial, sans-serif; font-weight: bold; font-size: 18px; font-style: italic; hyphens: auto; word-break: normal; overflow-wrap: break-word; text-wrap: balance; }
+    p { hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    hr { height: 4px; margin: 20px 0; border: none; background-color: #000000; }
+    blockquote { margin-left: 0; padding-left: 20px; border-left: 8px solid #f5f5f5; hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    mark { padding: 0 2px; border-radius: 4px; background-color: #ffff00; color: #000000; }
+    a:link { color: #0000cd; }
+    a:visited { color: #9400d3; }
+    a:hover { outline: none; color: #000080; }
+    a:focus { outline: none; color: #000080; }
+    a:active { color: #dc143c; }
+    ol { hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    ul { hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    li { position: relative; padding-left: 20px; hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    ol li input[type="checkbox"], ul li input[type="checkbox"] { vertical-align: baseline; accent-color: #000000; opacity: 1; cursor: not-allowed; }
+    dt { font-weight: bold; hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    dd { position: relative; margin-left: 0; padding-left: 20px; font-style: italic; hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    code { padding: 2px 4px; border-radius: 4px; font-family: "$mono", "Liberation Mono", "Courier New", Courier, monospace; font-size: 0.9em; line-height: 1; hyphens: none !important; white-space: normal; word-break: break-all; overflow-wrap: anywhere; }
+    pre { max-width: 100%; margin: 0; padding: 20px; border: 1px solid #000000; background-color: #f5f5f5; overflow: auto; scrollbar-color: #000000 transparent; white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere; }
+    pre > code { display: block; margin: 0; padding: 0; border: none; border-radius: 0; line-height: 1.2; background-color: transparent; overflow: visible; hyphens: none !important; white-space: pre; word-break: normal; overflow-wrap: normal; }
+    div.code-lang { display: block; padding: 10px 20px; font-family: "$mono", "Liberation Mono", "Courier New", Courier, monospace; font-size: 0.9em; line-height: 1; background-color: #000000; color: #ffffff; font-weight: bold; }
+    table { margin: 20px 0; border-collapse: collapse; }
+    th { padding: 10px 12px; border: 1px solid #000000; font-weight: bold; }
+    td { padding: 10px 12px; border: 1px solid #000000; }
+    thead tr { background-color: #000000; color: #ffffff; }
+    thead th { hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    thead td { hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    tbody th { hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    tbody td { hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    tfoot tr { background-color: #f5f5f5; font-style: italic; }
+    tfoot th { hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    tfoot td { hyphens: auto; word-break: break-word; overflow-wrap: anywhere; }
+    figure { display: block; margin: 0; }
+    figure img { display: block; max-width: 100%; height: auto; }
+    figcaption { text-align: left; font-style: italic; hyphens: auto; hyphenate-limit-chars: 6 3 3; word-break: normal; overflow-wrap: break-word; }
+    ruby { ruby-position: over; ruby-align: space-around; }
+    rt { letter-spacing: 0.05em; font-size: 0.55em; line-break: strict; white-space: nowrap; overflow-wrap: normal; }
+    rp { display: none; }
+    span[lang="ja"] { font-family: "Noto Serif CJK JP", "Source Han Serif JP", "源ノ明朝", "Source Han Serif", "Hiragino Mincho ProN", "Hiragino Mincho Pro", "IPAexMincho", "IPAMincho", "MS PMincho", "MS Mincho", serif; word-break: break-all; line-break: normal; }
+    span[lang="zh-CN"] { font-family: "Noto Serif CJK SC", "Source Han Serif SC", "思源宋体", "Source Han Serif CN", "Source Han Serif", "Songti SC", "FandolSong", "WenQuanYi Bitmap Song", "SimSun", serif; word-break: break-all; line-break: normal; }
+    span[lang="zh-Hans"] { font-family: "Noto Serif CJK SC", "Source Han Serif SC", "思源宋体", "Source Han Serif CN", "Source Han Serif", "Songti SC", "FandolSong", "WenQuanYi Bitmap Song", "SimSun", serif; word-break: break-all; line-break: normal; }
+    span[lang="zh-TW"] { font-family: "Noto Serif CJK TC", "Source Han Serif TC", "思源宋體", "Source Han Serif TW", "Source Han Serif", "Apple LiSung", "LiSong Pro", "HanaMinA", "PMingLiU", "MingLiU", serif; word-break: break-all; line-break: normal; }
+    span[lang="zh-Hant"] { font-family: "Noto Serif CJK TC", "Source Han Serif TC", "思源宋體", "Source Han Serif TW", "Source Han Serif", "Apple LiSung", "LiSong Pro", "HanaMinA", "PMingLiU", "MingLiU", serif; word-break: break-all; line-break: normal; }
+    span[lang="zh-HK"] { font-family: "Noto Serif CJK HK", "Source Han Serif HK", "思源宋體 香港", "思源宋體", "Source Han Serif", "Apple LiSung", "LiSong Pro", "HanaMinA", "MingLiU_HKSCS", "PMingLiU", "MingLiU", serif; word-break: break-all; line-break: normal; }
+    span[lang="ko"] { font-family: "Noto Serif CJK KR", "Source Han Serif KR", "본명조", "Source Han Serif", "AppleMyungjo", "UnBatang", "은바탕", "Batang", serif; word-break: break-all; line-break: normal; }
+    .footnotes { margin-top: 2em; font-size: 0.9em; color: #666; }
+    a { text-decoration: underline; font-style: italic; }
+    """)
+
 _LATEX_PREAMBLE_TEMPLATE: Final[Template] = Template(
     r"""\usepackage[${geometry_options}]{geometry}
 \usepackage{graphicx}
-\usepackage[export]{adjustbox}
-\usepackage{parskip}
 \usepackage{fancyhdr}
-\usepackage{lastpage}
 \usepackage{fontspec}
-\usepackage{xcolor}
 \usepackage{xeCJK}
 \usepackage{newunicodechar}
 \usepackage{ruby}
@@ -144,8 +194,6 @@ _LATEX_PREAMBLE_TEMPLATE: Final[Template] = Template(
 \usepackage{fvextra}
 \usepackage{titlesec}
 \usepackage{mdframed}
-\usepackage{tcolorbox}
-\tcbuselibrary{skins}
 \usepackage{colortbl}
 \usepackage{longtable}
 \setlength{\LTleft}{0pt}
@@ -159,9 +207,6 @@ _LATEX_PREAMBLE_TEMPLATE: Final[Template] = Template(
 \newcolumntype{C}{>{\Centering\arraybackslash}X}
 \newcolumntype{R}{>{\RaggedLeft\arraybackslash}X}
 \definecolor{shadecolor}{RGB}{245,245,245}
-\definecolor{codeborder}{RGB}{224,224,224}
-\definecolor{muted}{RGB}{82,82,82}
-\newcommand{\printlinkurl}[1]{{\footnotesize\ttfamily\color{muted}\nolinkurl{#1}}}
 \mdfdefinestyle{codelangbox}{%
   linecolor=black, linewidth=0.6pt,
   frametitlefont=\small\bfseries\ttfamily\color{white},
@@ -183,27 +228,45 @@ _LATEX_PREAMBLE_TEMPLATE: Final[Template] = Template(
 \makeatother
 \renewenvironment{quote}{%
   \begin{mdframed}[leftline=true, rightline=false, topline=false, bottomline=false,
-    linecolor=black, linewidth=0.4pt, backgroundcolor=shadecolor,
-    innerleftmargin=15pt, innerrightmargin=15pt,
-    innertopmargin=9pt, innerbottommargin=9pt,
-    leftmargin=0pt, rightmargin=0pt, skipabove=15.821pt, skipbelow=\markdownblockskip]%
-  \RaggedRight\itshape
+    linecolor=shadecolor, linewidth=10pt,
+    innerleftmargin=20pt, innerrightmargin=0pt,
+    innertopmargin=4pt, innerbottommargin=0pt,
+    leftmargin=0pt, rightmargin=0pt, skipabove=9pt, skipbelow=5pt]%
+  % mdframed resets \rightskip and \@rightskip to 0pt while it opens its
+  % content box, which would silently justify the quote and make it the odd
+  % one out next to headings, paragraphs and lists.  Re-issue the ragged-right
+  % rule inside the box; \RaggedRight also restores \@rightskip, so nested
+  % lists inherit the same rule.
+  \RaggedRight
 }{%
   \end{mdframed}%
 }
-
+\makeatletter
+\providecommand{\pandocbounded}[1]{%
+  \begingroup
+  \setbox\@tempboxa\hbox{#1}%
+  \@tempdima=\dimexpr\ht\@tempboxa\relax
+  \@tempdimb=\dimexpr\wd\@tempboxa\relax
+  \ifdim\@tempdima>\textheight
+    \@tempdimb=\dimexpr\@tempdimb * \textheight / \@tempdima\relax
+    \@tempdima=\textheight
+  \fi
+  \ifdim\@tempdimb>\linewidth
+    \@tempdima=\dimexpr\@tempdima * \linewidth / \@tempdimb\relax
+    \@tempdimb=\linewidth
+  \fi
+  \edef\pandoc@wd{\the\@tempdimb}%
+  \edef\pandoc@ht{\the\@tempdima}%
+  \resizebox{\pandoc@wd}{\pandoc@ht}{#1}%
+  \endgroup
+}
+\makeatother
 \tolerance=3000
 \emergencystretch=1.5em
 \hyphenpenalty=10000
 \exhyphenpenalty=10000
 \RaggedRight
-\linespread{1.45}
-\newlength{\markdownblockskip}
-\setlength{\markdownblockskip}{\parskip}
-\setcounter{secnumdepth}{-\maxdimen}
-\usepackage[hidelinks]{hyperref}
 \usepackage{soul}
-\usepackage{soulpos}
 \sethlcolor{shadecolor}
 \soulregister{\textless}{1}
 \soulregister{\textgreater}{1}
@@ -212,22 +275,8 @@ _LATEX_PREAMBLE_TEMPLATE: Final[Template] = Template(
 \soulregister{\textasciicircum}{1}
 \soulregister{\slash}{0}
 \soulregister{\allowbreak}{0}
-\soulregister{\penalty}{1}
-\soulregister{\textbf}{1}
-\soulregister{\emph}{1}
-\soulregister{\textit}{1}
-\soulregister{\texttt}{1}
-\soulregister{\_}{1}
-\soulregister{\%}{1}
-\soulregister{\#}{1}
-\soulregister{\&}{1}
-\soulregister{\$$}{1}
-\soulregister{\{}{1}
-\soulregister{\}}{1}
-\soulregister{\underline}{1}
 \newcommand{\markhl}[1]{\sethlcolor{yellow}\hl{#1}\sethlcolor{shadecolor}}
-\ulposdef{\codehl}{\mbox{\color{shadecolor}\rule[-.3em]{\ulwidth}{1.2em}}}
-\renewcommand{\rubysep}{-0.43ex}
+\renewcommand{\rubysep}{0.3ex}
 \newunicodechar{^^^^2026}{\ldots}
 \newunicodechar{^^^^22ef}{\ldots}
 
@@ -235,20 +284,27 @@ $font_settings
 $cjk_font_settings
 
 \newfontfamily{\headfont}{$head_font}
-\newcommand{\RaggedRightHeading}{\setlength{\RaggedRightRightskip}{0pt plus 2em}\RaggedRight}
-\makeatletter
-\def\markdownh6{\@ssect{0pt}{\markdownblockskip}{\markdownblockskip}{\normalfont\fontsize{11}{13}\selectfont\bfseries\itshape\headfont\RaggedRightHeading}}
-\makeatother
-\titleformat{\section}{\fontsize{20}{25}\selectfont\RaggedRightHeading\bfseries\headfont}{\thesection}{1em}{}
-\titleformat{\subsection}{\fontsize{17}{21}\selectfont\RaggedRightHeading\bfseries\headfont}{\thesubsection}{1em}{}
-\titleformat{\subsubsection}{\fontsize{14.5}{18}\selectfont\RaggedRightHeading\bfseries\headfont}{\thesubsubsection}{1em}{}
-\titleformat{\paragraph}{\fontsize{12.5}{15}\selectfont\RaggedRightHeading\bfseries\headfont}{\theparagraph}{1em}{}
-\titleformat{\subparagraph}{\fontsize{11}{13}\selectfont\RaggedRightHeading\bfseries\headfont}{\thesubparagraph}{1em}{}
-\titlespacing*{\section}{0pt}{0pt}{\markdownblockskip}
-\titlespacing*{\subsection}{0pt}{\markdownblockskip}{\markdownblockskip}
-\titlespacing*{\subsubsection}{0pt}{\markdownblockskip}{\markdownblockskip}
-\titlespacing*{\paragraph}{0pt}{\markdownblockskip}{\markdownblockskip}
-\titlespacing*{\subparagraph}{0pt}{\markdownblockskip}{\markdownblockskip}
+% A heading is typeset at 13.5-24pt, so one line holds far fewer words than the
+% body text and a wide heading is the first thing to run past the right margin.
+% \RaggedRight is re-issued inside the heading so that its 2em of \rightskip
+% stretch is measured in the *heading's* font size (in the preamble it is
+% measured in the body size), which gives the line breaker room to move the
+% last word down. It also keeps the heading flush left: the right margin is
+% reached only where the words run out, never stretched to it. Hyphenation
+% stays off, as in the body text, so the heading gains no hyphens the HTML5
+% document does not have, and the Lua filter below supplies the break
+% opportunities instead -- at the spaces, and for a code span also after a
+% word-joining character.
+\titleformat{\section}{\fontsize{24}{29}\selectfont\RaggedRight\bfseries\headfont}{\thesection}{1em}{}
+\titleformat{\subsection}{\fontsize{21}{26}\selectfont\RaggedRight\bfseries\headfont}{\thesubsection}{1em}{}
+\titleformat{\subsubsection}{\fontsize{18}{22}\selectfont\RaggedRight\bfseries\headfont}{\thesubsubsection}{1em}{}
+\titleformat{\paragraph}{\fontsize{15}{19}\selectfont\RaggedRight\bfseries\headfont}{\theparagraph}{1em}{}
+\titleformat{\subparagraph}{\fontsize{13.5}{17}\selectfont\RaggedRight\bfseries\headfont}{\thesubparagraph}{1em}{}
+\titlespacing*{\section}{0pt}{1.2em}{0.6em}
+\titlespacing*{\subsection}{0pt}{1.2em}{0.6em}
+\titlespacing*{\subsubsection}{0pt}{1.2em}{0.6em}
+\titlespacing*{\paragraph}{0pt}{1.2em}{0.6em}
+\titlespacing*{\subparagraph}{0pt}{1.2em}{0.6em}
 \newcommand{\useSymbolFont}[1]{%
   \IfFontExistsTF{#1}{%
     \newfontfamily{\symbolfont}{#1}%
@@ -264,41 +320,35 @@ $cjk_font_settings
 \pagestyle{fancy}
 \fancyhf{}
 \fancyhead[C]{$header_title}
-\fancyfoot[C]{Page \thepage\ of \pageref{LastPage}}
+\fancyfoot[C]{\thepage}
 \renewcommand{\headrulewidth}{0pt}
-\providecommand{\tightlist}{%
-  \setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}%
 \AtBeginDocument{%
 \ifcsname Shaded\endcsname
   \renewenvironment{Shaded}{\begin{snugshade}}{\end{snugshade}}%
 \fi
 $document_hooks
 \let\oldhref\href
-\renewcommand{\href}[2]{\oldhref{#1}{\underline{\textcolor{black}{{#2}}}}}%
-\let\oldhyperref\hyperref
-\renewcommand{\hyperref}[2][]{\oldhyperref[#1]{\underline{#2}}}%
+\renewcommand{\href}[2]{\oldhref{#1}{\underline{\textcolor{blue}{{#2}}}}}%
 }
 """
 )
 
 
 def generate_css(config: FontConfig) -> str:
-    """Render canonical print CSS3 with configured fonts."""
-    raw = MarkdownToHTML.DOCUMENT_CSS
-    match = re.search(r"<style>\s*(.*?)</style>", raw, re.DOTALL)
-    css = match.group(1) if match else raw
-    overrides = (
-        ":root {\n"
-        f'  --font-serif: "{config.main}", serif;\n'
-        f'  --font-sans: "{config.head}", sans-serif;\n'
-        f'  --font-mono: "{config.mono}", monospace;\n'
-        "}\n"
+    """Render the embedded CSS template with the configured main, head and mono fonts."""
+    return _CSS_TEMPLATE.substitute(
+        main=config.main, head=config.head, mono=config.mono
     )
-    return overrides + css
 
 
 def _geometry_options(page_layout: str | None) -> str:
-    """Return the ``geometry`` package options for the requested orientation."""
+    """Return the ``geometry`` package options for the requested orientation.
+
+    ``geometry``'s own ``landscape`` key swaps paper width and height, so the
+    same margins apply to both orientations and nothing else in the text block
+    changes.  Portrait needs no key at all, which keeps the emitted preamble
+    byte-identical to the releases that had no orientation switch.
+    """
     layout = (
         (DEFAULT_PAGE_LAYOUT if page_layout is None else page_layout).strip().lower()
     )
@@ -307,9 +357,8 @@ def _geometry_options(page_layout: str | None) -> str:
             f"unknown page layout {page_layout!r}: expected one of "
             + ", ".join(repr(name) for name in PAGE_LAYOUTS)
         )
-    if layout == DEFAULT_PAGE_LAYOUT:
-        return "top=22mm,right=15mm,bottom=20mm,left=25mm"
-    return "top=18mm,right=20mm,bottom=18mm,left=20mm,landscape"
+    margin = f"margin={PAGE_MARGIN_MM}"
+    return margin if layout == DEFAULT_PAGE_LAYOUT else f"{margin},landscape"
 
 
 def generate_latex_preamble(
@@ -320,7 +369,11 @@ def generate_latex_preamble(
     document_hooks: str = "",
     page_layout: str | None = DEFAULT_PAGE_LAYOUT,
 ) -> str:
-    """Substitute fonts, page layout and document fragments into the LaTeX preamble."""
+    """Substitute the configured fonts, page layout and document fragments into the LaTeX preamble.
+
+    ``page_layout`` selects the page orientation; see :func:`_geometry_options`
+    for the accepted values and what each of them emits.
+    """
     return _LATEX_PREAMBLE_TEMPLATE.substitute(
         head_font=config.head,
         symbol_font=config.symbol,
@@ -332,356 +385,806 @@ def generate_latex_preamble(
     )
 
 
+# ===========================================================================
+# Monolithic Embedded Pandoc Lua Filter Template
+# ===========================================================================
+
+_FULL_LUA_FILTER_TEMPLATE: Final[Template] = Template("""local symbol_blocks = {
+  {0x2190, 0x21FF}, -- Arrows
+  {0x2200, 0x22FF}, -- Mathematical Operators
+  {0x2300, 0x23FF}, -- Miscellaneous Technical
+  {0x25A0, 0x25FF}, -- Geometric Shapes
+  {0x2600, 0x26FF}, -- Miscellaneous Symbols
+  {0x2700, 0x27BF}, -- Dingbats
+  {0x2B00, 0x2BFF}, -- Misc Symbols and Arrows
+  {0x1F300, 0x1F5FF}, -- Misc Symbols and Pictographs
+  {0x1F600, 0x1F64F}, -- Emoticons
+  {0x1F680, 0x1F6FF}, -- Transport
+  {0x1F700, 0x1F77F}, -- Alchemical
+  {0x1F900, 0x1F9FF}, -- Supplemental Symbols
+}
+
+local RUBY_CJK_FONT = '$ruby_cjk_font'
+
+local cjk_blocks = {
+  ja = {
+    {0x3040, 0x30FF}, {0x31F0, 0x31FF}, {0xFF66, 0xFF9F},
+  },
+  kr = {
+    {0x1100, 0x11FF}, {0x3130, 0x318F}, {0xAC00, 0xD7A3},
+  }
+}
+
+local function char_class(ch)
+  if ch:byte() < 0x80 then return 'latin' end
+  local n = utf8.codepoint(ch)
+
+  for _, r in ipairs(symbol_blocks) do
+    if n >= r[1] and n <= r[2] then return 'symbol' end
+  end
+
+  for lang, blocks in pairs(cjk_blocks) do
+    for _, r in ipairs(blocks) do
+      if n >= r[1] and n <= r[2] then return lang end
+    end
+  end
+  return 'latin'
+end
+
+local cjk_font_macros = { ja = 'cjkja', cn = 'cjkcn', tw = 'cjktw', hk = 'cjkhk', kr = 'cjkkr' }
+local cjk_mono_font_macros = { ja = 'cjkmja', cn = 'cjkmcn', tw = 'cjkmtw', hk = 'cjkmhk', kr = 'cjkmkr' }
+
+local function lang_to_cjk_key(lang)
+  if not lang then return nil end
+  lang = string.lower(lang)
+  if string.sub(lang, 1, 2) == 'zh' then
+    if lang == 'zh-hk' or lang == 'zh-hant-hk' or string.sub(lang, 1, 7) == 'zh-hant' or string.sub(lang, 1, 6) == 'zh-tw' or string.sub(lang, 1, 6) == 'zh-mo' then
+      return string.find(lang, 'hk') and 'hk' or 'tw'
+    end
+    return 'cn'
+  end
+  if string.sub(lang, 1, 2) == 'ko' then return 'kr' end
+  return 'ja'
+end
+
+local function strict_cjk_key(lang)
+  if not lang then return nil end
+  lang = string.lower(lang)
+  if string.sub(lang, 1, 2) == 'ja' then return 'ja' end
+  if string.sub(lang, 1, 2) == 'ko' then return 'kr' end
+  if string.sub(lang, 1, 2) == 'zh' then
+    if string.find(lang, 'hk') then return 'hk' end
+    if string.sub(lang, 1, 7) == 'zh-hant' or string.find(lang, 'tw') or string.find(lang, 'mo') then return 'tw' end
+    return 'cn'
+  end
+  return nil
+end
+
+local function wrap_scripts(text)
+  local out = pandoc.List()
+  local buf = {}
+  local cls = 'latin'
+
+  local function flush()
+    if #buf > 0 then
+      local joined_buf = table.concat(buf)
+      if cls == 'symbol' then
+        out:insert(pandoc.RawInline('latex', '{\\\\symbolfont{' .. joined_buf .. '}}'))
+      elseif cls == 'ja' then
+        out:insert(pandoc.RawInline('latex', '{\\\\cjkja{' .. joined_buf .. '}}'))
+      elseif cls == 'kr' then
+        out:insert(pandoc.RawInline('latex', '{\\\\cjkkr{' .. joined_buf .. '}}'))
+      else
+        out:insert(pandoc.Str(joined_buf))
+      end
+      buf = {}
+    end
+  end
+
+  for ch in text:gmatch(utf8.charpattern) do
+    local c = char_class(ch)
+    if c ~= cls then
+      flush()
+      cls = c
+    end
+    buf[#buf + 1] = ch
+  end
+  flush()
+  return out
+end
+
+function Str(el)
+  local out = wrap_scripts(el.text)
+  if #out == 1 and out.t == 'Str' and out.text == el.text then
+    return nil
+  end
+  return out
+end
+
+local code_escapes = {
+  ['\\\\'] = '\\\\textbackslash{}', ['{'] = '\\\\{', ['}'] = '\\\\}',
+  ['$$'] = '\\\\$$', ['&'] = '\\\\&', ['#'] = '\\\\#', ['_'] = '\\\\_',
+  ['%'] = '\\\\%', ['^'] = '\\\\textasciicircum{}', ['~'] = '\\\\textasciitilde{}',
+  ['<'] = '<', ['>'] = '>',
+}
+
+local function latex_escape_code(text)
+  return (text:gsub(utf8.charpattern, function(ch) return code_escapes[ch] or ch end))
+end
+
+-- Filled in below, once the text serializers it depends on are defined.
+local hdr_walker
+
+local SE_ANY = '\\\\penalty1000{}'
+local SE_PUNCT = '\\\\penalty500{}'
+
+local seps = {
+  ['-'] = true, ['/'] = true, ['='] = true, ['\\\\_'] = true,
+  ['('] = true, ['['] = true, ['\\\\{'] = true, ['\\\\textbackslash{}'] = true,
+  [','] = true, [':'] = true, [';'] = true,
+  ['.'] = true, ['!'] = true, ['?'] = true,
+}
+
+local function tokenize(escaped)
+  local tokens = {}
+  local i = 1
+  local len = #escaped
+  while i <= len do
+    local tok
+    local c = escaped:sub(i, i)
+    if c == '\\\\' then
+      local j = i + 1
+      local ch = escaped:sub(j, j)
+      if ch:match('[a-zA-Z]') then
+        local k = j
+        while k <= len and escaped:sub(k, k):match('[a-zA-Z]') do k = k + 1 end
+        tok = escaped:sub(i, k - 1)
+        local rest = escaped:sub(k)
+        if rest:sub(1, 1) == '{' then
+          local close = rest:find('}', 2)
+          if close then tok = tok .. rest:sub(1, close) end
+        end
+      else
+        tok = escaped:sub(i, i + 1)
+      end
+    else
+      local nb = 1
+      local b = escaped:byte(i)
+      if b then
+        if b >= 240 then nb = 4 elseif b >= 224 then nb = 3 elseif b >= 192 then nb = 2 end
+      end
+      tok = escaped:sub(i, i + nb - 1)
+    end
+    tokens[#tokens + 1] = tok
+    i = i + #tok
+  end
+  return tokens
+end
+
+local function breakable_code(escaped)
+  local out = {}
+  for _, tok in ipairs(tokenize(escaped)) do
+    local kind = SE_ANY
+    if tok == ' ' then
+      kind = '\\\\allowbreak{}'
+    elseif seps[tok] then
+      kind = SE_PUNCT
+    end
+    out[#out + 1] = tok
+    out[#out + 1] = kind
+  end
+  return table.concat(out)
+end
+
+local function code_latex(el)
+  return '\\\\texttt{' .. breakable_code(latex_escape_code(el.text)) .. '}'
+end
+
+local function after_spacing(body, slack)
+  if not slack then return body .. '\\n\\\\par' end
+  return body .. '\\n\\\\par\\\\vspace{3pt}'
+end
+
+local function cjk_mono_wrap(body, key)
+  if not key then return body end
+  local macro = cjk_mono_font_macros[key] or 'cjkmja'
+  return '{\\\\' .. macro .. '{' .. body .. '}}'
+end
+
+local function code_box(code, title)
+  local opts = 'style=codelangbox'
+  if title then opts = opts .. ', frametitle={' .. title .. '}' end
+  return table.concat({
+    '\\\\begin{mdframed}[' .. opts .. ']\\n',
+    '\\\\begin{Verbatim}[frame=none, breaklines, breaksymbolleft={}, vspace=0pt]\\n',
+    code, '\\n',
+    '\\\\end{Verbatim}\\n',
+    '\\\\end{mdframed}\\\\vspace{5pt}'
+  })
+end
+
+local function code_emit(el)
+  local body = code_latex(el)
+  local lang = el.attributes and el.attributes['lang']
+  return pandoc.RawInline('latex', cjk_mono_wrap(body, strict_cjk_key(lang)))
+end
+
+local function code_block_latex(el)
+  local body = code_box(el.text)
+  local lang = (el.attributes and el.attributes['lang']) or (el.classes and el.classes[1])
+  return cjk_mono_wrap(body, strict_cjk_key(lang))
+end
+
+local escape_nobreak
+local inline_nobreak
+local serialize_nobreak
+
+local function latex_escape_chars(s)
+  s = s:gsub('\\\\', '\\\\textbackslash{}')
+  -- The replacement must be a backslash followed by the capture (`\\%1`); a
+  -- `%` there would be read as the capture marker and the matched character
+  -- would be dropped from the output.
+  s = s:gsub('([{}$$&#_%%%%])', '\\\\%1')
+  s = s:gsub('~', '\\\\textasciitilde{}')
+  s = s:gsub('%%^', '\\\\textasciicircum{}')
+  return s
+end
+
+local body_walker = {
+  Code = code_emit,
+  HorizontalRule = function()
+    return pandoc.RawBlock('latex', '\\\\noindent\\\\rule{\\\\linewidth}{1.2pt}')
+  end,
+  Mark = function(el)
+    return pandoc.RawInline('latex', '\\\\markhl{' .. serialize_nobreak(el.content) .. '}')
+  end,
+}
+
+local function has_class(el, name)
+  local classes = {}
+  for _, c in ipairs(el.classes) do classes[c] = true end
+  return classes[name] == true
+end
+
+local function is_wide_char(tok)
+  local b = tok:byte()
+  return b ~= nil and b >= 224
+end
+
+local function breakable_text(escaped)
+  local out = {}
+  for _, tok in ipairs(tokenize(escaped)) do
+    if tok == ' ' or is_wide_char(tok) then
+      out[#out + 1] = tok
+      out[#out + 1] = '\\\\allowbreak{}'
+    elseif seps[tok] then
+      out[#out + 1] = tok
+      out[#out + 1] = SE_PUNCT
+    else
+      out[#out + 1] = tok
+    end
+  end
+  return table.concat(out)
+end
+
+local function latex_escape_text(s)
+  return breakable_text(latex_escape_chars(s))
+end
+
+-- A heading is set flush left and is broken at a space and nowhere else.
+-- This is `breakable_text` without its punctuation branch: the `\\penalty`
+-- it puts after a comma, a full stop or a closing bracket would let a
+-- heading split a phrase that the paragraph under it keeps whole, so the
+-- title would not read the way the text does.  An ideograph keeps its own
+-- opportunity, as in the body, because CJK has no spaces to break at.
+local function breakable_heading(escaped)
+  local out = {}
+  for _, tok in ipairs(tokenize(escaped)) do
+    out[#out + 1] = tok
+    if tok == ' ' or is_wide_char(tok) then out[#out + 1] = '\\\\allowbreak{}' end
+  end
+  return table.concat(out)
+end
+
+local function latex_escape_heading(s)
+  return breakable_heading(latex_escape_chars(s))
+end
+
+-- A code span in a heading follows the same rules as the words around it: a
+-- space is the first choice, exactly where the heading's own text breaks, and a
+-- word-joining character comes next so that `korean-romanizer` may become
+-- `korean-` / `romanizer` instead of having to fit a whole line by itself.
+-- Nothing else gets a chance.  `breakable_code` offers a break after every
+-- character, and keeping that here as a supposed last resort does not work:
+-- the penalty is cheap enough that the line breaker takes it even when a space
+-- or a joiner was available, which is how `Python` became `Pyth` / `on`.  A
+-- span with no break point at all now overhangs the margin instead, exactly as
+-- any other word too long to fit would.
+-- The keys are the tokens `tokenize` yields from an *escaped* string, so a
+-- character that `latex_escape_code` rewrites has to be listed in its escaped
+-- form: an underscore and a backslash both come out of it as LaTeX macros.
+-- Spelling either of them as the plain character would never match a token.
+local HEADING_CODE_BREAKS = {
+  ['-'] = true, ['/'] = true, ['='] = true,
+  ['\\\\_'] = true, ['\\\\textbackslash{}'] = true,
+}
+
+local function breakable_heading_code(escaped)
+  local out = {}
+  for _, tok in ipairs(tokenize(escaped)) do
+    out[#out + 1] = tok
+    if tok == ' ' or is_wide_char(tok) or HEADING_CODE_BREAKS[tok] then
+      out[#out + 1] = '\\\\allowbreak{}'
+    end
+  end
+  return table.concat(out)
+end
+
+local function code_heading_latex(el)
+  return '\\\\texttt{' .. breakable_heading_code(latex_escape_code(el.text)) .. '}'
+end
+
+-- An H6 is set as a bold-italic paragraph rather than through `\titleformat`,
+-- but it is still a title, so it has to break like one: at spaces, and never
+-- after punctuation or inside a word.  A filter only sees a `Span` after the
+-- inline filters have already run over its content, so the paragraph break
+-- tokens are taken back out of the serialised result instead of being produced
+-- differently to begin with.  Dropping a penalty can only remove a break
+-- opportunity, never add one, which is why this is safe to do on the finished
+-- string; every other block keeps the break rules it always had.
+--
+-- `SE_PUNCT` and `SE_ANY` hold no Lua pattern characters, so they can be used
+-- as patterns directly.
+local function breaks_at_spaces_only(latex)
+  return (latex:gsub(SE_PUNCT, ''):gsub(SE_ANY, ''))
+end
+
+-- Headings are serialised by `latex_escape_heading` and `code_heading_latex`
+-- rather than by the body writers, so that a long heading still wraps instead
+-- of running past the right margin: the text at its spaces, and a code span at
+-- its spaces and word joiners.
+hdr_walker = {
+  Str = function(inl)
+    return pandoc.List{pandoc.RawInline('latex', latex_escape_heading(inl.text))}
+  end,
+  Code = function(el)
+    return pandoc.RawInline('latex', code_heading_latex(el))
+  end,
+}
+
+escape_nobreak = function(s)
+  return latex_escape_chars(s)
+end
+
+inline_nobreak = function(inl)
+  local t = inl.t
+  if t == 'Str' then return escape_nobreak(inl.text) end
+  if t == 'RawInline' then return inl.text end
+  if t == 'Code' then return code_latex(inl) end
+  if t == 'Space' or t == 'SoftBreak' then return ' ' end
+  if t == 'Strong' then return '\\\\textbf{' .. serialize_nobreak(inl.content) .. '}' end
+  if t == 'Emph' then return '\\\\emph{' .. serialize_nobreak(inl.content) .. '}' end
+  if t == 'Mark' then return '\\\\markhl{' .. serialize_nobreak(inl.content) .. '}' end
+  if t == 'Link' then return '\\\\href{' .. inl.target .. '}{' .. serialize_nobreak(inl.content) .. '}' end
+  return pandoc.utils.stringify(inl)
+end
+
+serialize_nobreak = function(inlines)
+  local out = {}
+  for i = 1, #inlines do out[i] = inline_nobreak(inlines[i]) end
+  return table.concat(out)
+end
+
+local inline_handlers = {
+  Str = function(inl) return latex_escape_text(inl.text) end,
+  RawInline = function(inl) return inl.text end,
+  Code = function(inl) return code_latex(inl) end,
+  Space = function() return ' ' end,
+  SoftBreak = function() return ' ' end,
+  Strong = function(inl) return '\\\\textbf{' .. serialize_inlines(inl.content) .. '}' end,
+  Emph = function(inl) return '\\\\emph{' .. serialize_inlines(inl.content) .. '}' end,
+  Mark = function(inl) return '\\\\markhl{' .. serialize_nobreak(inl.content) .. '}' end,
+  Link = function(inl) return '\\\\href{' .. inl.target .. '}{' .. serialize_inlines(inl.content) .. '}' end,
+}
+
+function inline_latex(inl)
+  local handler = inline_handlers[inl.t]
+  return handler and handler(inl) or pandoc.utils.stringify(inl)
+end
+
+function serialize_inlines(inlines)
+  local out = {}
+  for i = 1, #inlines do out[i] = inline_latex(inlines[i]) end
+  return table.concat(out)
+end
+
+local function cell_latex(cell)
+  local out = {}
+  for _, blk in ipairs(cell.contents) do
+    if blk.t == 'Para' or blk.t == 'Plain' then
+      out[#out + 1] = serialize_inlines(blk.content)
+    else
+      out[#out + 1] = pandoc.utils.stringify(blk)
+    end
+  end
+  return table.concat(out, ' ')
+end
+
+local function row_latex(row, pre, post)
+  local cells = {}
+  for i, cell in ipairs(row.cells) do
+    local body = cell_latex(cell)
+    if pre and post then body = table.concat({pre, body, post}) end
+    cells[i] = body
+  end
+  return table.concat(cells, ' & ') .. ' \\\\\\\\'
+end
+
+local function inlines_need_wrap(inlines)
+  for _, inl in ipairs(inlines) do
+    local t = inl.t
+    if (t == 'Code' or t == 'Str') and #inl.text >= 40 then return true end
+    if t == 'Link' and #inl.target >= 60 then return true end
+    if (t == 'Strong' or t == 'Emph') and inlines_need_wrap(inl.content) then return true end
+  end
+  return false
+end
+
+local function cell_needs_wrap(cell)
+  for _, blk in ipairs(cell.contents) do
+    if (blk.t == 'Para' or blk.t == 'Plain') and inlines_need_wrap(blk.content) then return true end
+  end
+  return false
+end
+
+local function est_width(s)
+  local w = 0
+  local i = 1
+  while i <= #s do
+    local b = s:byte(i)
+    local nb = 1
+    if b and b >= 240 then nb = 4 elseif b and b >= 224 then nb = 3 elseif b and b >= 192 then nb = 2 end
+    if b and b < 128 then
+      w = w + ((s:sub(i, i) == ' ') and 0.25 or 0.5)
+    else
+      w = w + (nb >= 3 and 1.0 or 0.5)
+    end
+    i = i + nb
+  end
+  return w
+end
+
+local function cell_width(cell)
+  local w = 0
+  for _, blk in ipairs(cell.contents) do
+    if blk.t == 'Para' or blk.t == 'Plain' then
+      w = w + est_width(pandoc.utils.stringify(blk.content))
+    end
+  end
+  return w
+end
+
+local MAX_TABLE_EM = 36
+
+local function table_latex(tbl)
+  local ncols = #tbl.colspecs
+  local colwide = {}
+  for i = 1, ncols do colwide[i] = 0 end
+  local any_long = false
+
+  local function scan_rows(rows)
+    for _, row in ipairs(rows) do
+      for ci, cell in ipairs(row.cells) do
+        local cw = cell_width(cell)
+        if cw > colwide[ci] then colwide[ci] = cw end
+        if cell_needs_wrap(cell) then any_long = true end
+      end
+    end
+  end
+
+  if tbl.head then scan_rows(tbl.head.rows) end
+  if tbl.foot then scan_rows(tbl.foot.rows) end
+  for _, b in ipairs(tbl.bodies) do scan_rows(b.body) end
+
+  local total = 0
+  for i = 1, ncols do total = total + colwide[i] end
+  local any_x = any_long or total > MAX_TABLE_EM
+
+  local spec = {}
+  for i, cs in ipairs(tbl.colspecs) do
+    local xchar = (cs == 'AlignCenter') and 'C' or ((cs == 'AlignRight') and 'R' or 'L')
+    local achar = (cs == 'AlignCenter') and 'c' or ((cs == 'AlignRight') and 'r' or 'l')
+    spec[#spec + 1] = '|' .. (any_x and xchar or achar)
+  end
+  spec[#spec + 1] = '|'
+  local colspec = table.concat(spec)
+
+  local begin = any_x and '\\\\begin{xltabular}{\\\\linewidth}{' .. colspec .. '}' or ('\\\\begin{longtable}{' .. colspec .. '}')
+  local out = { begin }
+  local head_rows = tbl.head and tbl.head.rows or {}
+  local foot_rows = tbl.foot and tbl.foot.rows or {}
+
+  if #head_rows > 0 then
+    for i, row in ipairs(head_rows) do
+      local pre = (i == 1) and '\\\\hline\\\\rowcolor{black}' or ''
+      out[#out + 1] = pre .. row_latex(row, '\\\\textcolor{white}{\\\\bfseries ', '}')
+    end
+    out[#out + 1] = '\\\\hline\\\\endhead'
+  end
+
+  if #foot_rows > 0 then
+    for _, row in ipairs(foot_rows) do
+      out[#out + 1] = '\\\\hline\\\\rowcolor{shadecolor}' .. row_latex(row, '\\\\textit{', '}')
+    end
+    out[#out + 1] = '\\\\hline\\\\endlastfoot'
+  end
+
+  for _, b in ipairs(tbl.bodies) do
+    for i, row in ipairs(b.body) do
+      local pre = (i == 1 and #head_rows > 0) and '' or '\\\\hline '
+      out[#out + 1] = pre .. row_latex(row, nil)
+    end
+  end
+
+  if #foot_rows == 0 and #out > 0 then out[#out] = out[#out] .. '\\\\hline' end
+  out[#out + 1] = any_x and '\\\\end{xltabular}' or '\\\\end{longtable}'
+  return after_spacing(table.concat(out, '\\n'), false)
+end
+
+local function definition_list_latex(items)
+  local chunks = {}
+  local head_defs = ''
+  for idx, item in ipairs(items) do
+    local defs = {}
+    for _, def in ipairs(item[2]) do
+      local def_parts = {}
+      for _, blk in ipairs(def) do
+        if blk.t == 'Para' or blk.t == 'Plain' then
+          def_parts[#def_parts + 1] = serialize_inlines(blk.content)
+        else
+          def_parts[#def_parts + 1] = pandoc.utils.stringify(blk)
+        end
+      end
+      defs[#defs + 1] = '\\\\hspace*{1.5em}{\\\\itshape ' .. table.concat(def_parts, ' ') .. '}\\\\par'
+    end
+    if idx == 1 then
+      chunks[1] = '\\\\textbf{' .. serialize_inlines(item[1]) .. '}\\\\par'
+      head_defs = table.concat(defs, ' ')
+    else
+      chunks[#chunks + 1] = '\\\\textbf{' .. serialize_inlines(item[1]) .. '}\\\\par' .. table.concat(defs, ' ')
+    end
+  end
+  if not chunks[2] then return '\\\\vspace{3pt}' .. chunks[1] .. '\\\\begingroup\\\\parskip0pt ' .. head_defs .. '\\\\endgroup' end
+  return '\\\\vspace{3pt}' .. chunks[1] .. '\\\\begingroup\\\\parskip0pt ' .. head_defs .. ' ' .. table.concat(chunks, ' ', 2) .. '\\\\endgroup'
+end
+
+local function render_code_lang_block(label, code, lang)
+  if not lang then
+    local n = label:gsub('/','')
+    if n ~= '' then lang = n end
+  end
+  return cjk_mono_wrap(code_box(code, label), strict_cjk_key(lang))
+end
+
+local function percent_decode(s)
+  local out = s:gsub('%%(%x%x)', function(hex) return string.char(tonumber(hex, 16)) end)
+  return out
+end
+
+local function escape_image_src(s)
+  local src = percent_decode(s)
+  src = src:gsub('%%', '\\\\%%')
+  return src
+end
+
+local function image_inline_latex(el)
+  local src = escape_image_src(el.src)
+  local alt = latex_escape_chars(pandoc.utils.stringify(el.caption))
+  if src:sub(1, 5) == 'data:' then
+    if alt == '' then alt = 'image' end
+    return pandoc.RawInline('latex', '{\\\\itshape [' .. alt .. ']}')
+  end
+  return pandoc.RawInline('latex', '\\\\pandocbounded{\\\\includegraphics[keepaspectratio,alt={' .. alt .. '}]{' .. src .. '}}')
+end
+
+local function figure_latex(fig)
+  local cap = serialize_inlines(fig.caption.long)
+  local imgs = pandoc.List()
+  local scan = { Image = function(el) imgs:insert(el) return el end }
+  for i = 1, #fig.content do pandoc.walk_block(fig.content[i], scan) end
+
+  local im = {}
+  for i = 1, #imgs do im[i] = image_inline_latex(imgs[i]).text end
+  local out = { '\\\\noindent', table.concat(im, '\\\\par\\\\smallskip\\\\par') }
+  if cap ~= '' then out[#out + 1] = '\\\\par\\n{\\\\itshape ' .. cap .. '}' end
+  out[#out + 1] = '\\n\\\\par'
+  return after_spacing(table.concat(out))
+end
+
+-- `pandoc.walk_inline` applies only the *global* filters to the element handed
+-- to it; a filter table is only consulted while descending into children. Run
+-- the global filters and then the walker handlers ourselves so that
+-- `hdr_walker` actually applies to the heading's own inlines.
+local function walk_header_inlines(inlines, walker)
+  local cc = pandoc.List()
+  for i = 1, #inlines do
+    local res = pandoc.walk_inline(inlines[i], walker)
+    if res.tag then res = { res } end
+    for k = 1, #res do
+      local inl = res[k]
+      local handler = walker[inl.t]
+      if handler then
+        local out = handler(inl)
+        if out.tag then cc:insert(out) else for m = 1, #out do cc:insert(out[m]) end end
+      else
+        cc:insert(inl)
+      end
+    end
+  end
+  return cc
+end
+
+function Pandoc(doc)
+  local out = pandoc.List()
+  local i = 1
+  local blocks_len = #doc.blocks
+  while i <= blocks_len do
+    local b = doc.blocks[i]
+    if b.t == 'Header' then
+      local cc = walk_header_inlines(b.content, hdr_walker)
+      if b.level == 2 and b.identifier == 'toc' then
+        b.content = pandoc.List{pandoc.RawInline('latex', '\\\\textit{' .. serialize_inlines(cc) .. '}')}
+      else
+        b.content = cc
+      end
+      out:insert(b)
+      i = i + 1
+    else
+      local nb = doc.blocks[i + 1]
+      if b.t == 'Div' and has_class(b, 'code-lang') then
+        local label = pandoc.utils.stringify(b.content)
+        if nb and nb.t == 'CodeBlock' then
+          out:insert(pandoc.RawBlock('latex', render_code_lang_block(label, nb.text, nb.classes and nb.classes[1])))
+          i = i + 2
+        else
+          out:insert(pandoc.RawBlock('latex', '\\\\noindent{\\\\small\\\\texttt{' .. label .. '}}\\\\par'))
+          i = i + 1
+        end
+      elseif b.t == 'Table' then out:insert(pandoc.RawBlock('latex', table_latex(b))); i = i + 1
+      elseif b.t == 'HorizontalRule' then out:insert(pandoc.RawBlock('latex', '\\\\noindent\\\\rule{\\\\linewidth}{1.2pt}')); i = i + 1
+      elseif b.t == 'Figure' then out:insert(pandoc.RawBlock('latex', figure_latex(b))); i = i + 1
+      elseif b.t == 'DefinitionList' then
+        local items = {}
+        for _, it in ipairs(b.content) do items[#items + 1] = it end
+        while doc.blocks[i + 1] and doc.blocks[i + 1].t == 'DefinitionList' do
+          i = i + 1
+          for _, it in ipairs(doc.blocks[i].content) do items[#items + 1] = it end
+        end
+        out:insert(pandoc.RawBlock('latex', definition_list_latex(items)))
+        i = i + 1
+      elseif b.t == 'CodeBlock' then out:insert(pandoc.RawBlock('latex', code_block_latex(b))); i = i + 1
+      else
+        if b.t == 'BulletList' or b.t == 'OrderedList' then
+          out:insert(pandoc.RawBlock('latex', '\\\\kern3pt'))
+        end
+        out:insert(pandoc.walk_block(b, body_walker)); i = i + 1
+      end
+    end
+  end
+  doc.blocks = out
+  return doc
+end
+
+local function plain_text(inlines)
+  local parts = {}
+  for i = 1, #inlines do
+    local x = inlines[i]
+    if x.t == 'Str' then parts[#parts + 1] = x.text
+    elseif x.t == 'RawInline' then
+      parts[#parts + 1] = x.text:match('{\\\\cjk%%a+{(.-)}}') or x.text:match('{\\\\symbolfont{(.-)}}') or x.text
+    else parts[#parts + 1] = pandoc.utils.stringify(x) end
+  end
+  return table.concat(parts)
+end
+
+function Link(el)
+  local lang = el.attributes['lang']
+  if lang and not el.attributes['rt'] then
+    local key = lang_to_cjk_key(lang)
+    local macro = cjk_font_macros[key] or 'cjkja'
+    return pandoc.RawInline('latex', '\\\\href{' .. el.target .. '}{{\\\\' .. macro .. '{' .. serialize_inlines(el.content) .. '}}}')
+  end
+end
+
+function Span(el)
+  local lang = el.attributes['lang']
+  if lang and not (el.attributes['rt']) then
+    local key = lang_to_cjk_key(lang)
+    local macro = cjk_font_macros[key] or 'cjkja'
+    return pandoc.RawInline('latex', '{\\\\' .. macro .. '{' .. serialize_inlines(el.content) .. '}}')
+  end
+  local rt = el.attributes['rt']
+  if rt then
+    el.attributes['rt'] = nil
+    return pandoc.RawInline('latex', '{\\\\CJKfontspec{' .. RUBY_CJK_FONT .. '}\\\\ruby{' .. plain_text(el.content) .. '}{' .. rt .. '}}')
+  end
+  if has_class(el, 'task-check') then
+    local checked = el.attributes['data-checked'] == '1'
+    return pandoc.RawInline('latex', checked and '\\\\checkboxchecked{}' or '\\\\checkboxempty{}')
+  end
+  if has_class(el, 'mark') then
+    return pandoc.RawInline('latex', '\\\\markhl{' .. serialize_nobreak(el.content) .. '}')
+  end
+  if has_class(el, 'h6') then
+    local body = breaks_at_spaces_only(serialize_inlines(el.content))
+    return pandoc.RawInline('latex', '\\\\textbf{\\\\emph{\\\\headfont{\\\\fontsize{12}{15}\\\\selectfont{' .. body .. '}}}}')
+  end
+end
+""")
+
+# ===========================================================================
+# Regular Expression Matchers, Metadata Parsers & Cached Font System Lookups
+# ===========================================================================
+
+_FULL_DOC_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*<(?:!doctype html|html(?:\s|>))", re.IGNORECASE
+)
+_HTML_LANG_RE: Final[re.Pattern[str]] = re.compile(
+    r'<html[^>]*\blang="([^"]*)"', re.IGNORECASE
+)
+_TITLE_RE: Final[re.Pattern[str]] = re.compile(
+    r"<title>(.*?)</title>", re.DOTALL | re.IGNORECASE
+)
+
+_META_RE: Final[Mapping[str, re.Pattern[str]]] = {
+    "author": re.compile(
+        r'<meta\s+[^>]*name="author"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
+    ),
+    "description": re.compile(
+        r'<meta\s+[^>]*name="description"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
+    ),
+    "keywords": re.compile(
+        r'<meta\s+[^>]*name="keywords"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
+    ),
+    "published": re.compile(
+        r'<meta\s+[^>]*name="published"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
+    ),
+}
+
+_LATEX_SPECIAL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"([\\{}%#&_~^])")
 _LATEX_REPLACEMENTS: Final[Mapping[str, str]] = {
     "\\": r"\textbackslash{}",
     "{": r"\{",
     "}": r"\}",
     "%": r"\%",
     "#": r"\#",
-    "$": r"\$",
     "&": r"\&",
     "_": r"\_",
     "~": r"\textasciitilde{}",
     "^": r"\textasciicircum{}",
 }
 
-
-def _latex_escape_chars(s: str) -> str:
-    """Escape LaTeX-special characters in plain text."""
-    return "".join(_LATEX_REPLACEMENTS.get(ch, ch) for ch in s)
-
-
-_latex_escape_text = _latex_escape_chars
-
-
-def _latex_escape(value: str) -> str:
-    """Escape LaTeX-special characters so ``value`` is safe in LaTeX/PDF metadata."""
-    if not value:
-        return ""
-    return _latex_escape_chars(value)
-
-
-_CODE_ESCAPES: Final[Mapping[str, str]] = {
-    "\\": r"\textbackslash{}",
-    "{": r"\{",
-    "}": r"\}",
-    "$": r"\$",
-    "&": r"\&",
-    "#": r"\#",
-    "_": r"\_",
-    "%": r"\%",
-    "^": r"\textasciicircum{}",
-    "~": r"\textasciitilde{}",
-    "<": "<",
-    ">": ">",
-}
-
-
-def _latex_escape_code(text: str) -> str:
-    """Escape LaTeX-special characters inside a monospace span (not breakable)."""
-    return "".join(_CODE_ESCAPES.get(ch, ch) or ch for ch in text)
-
-
-_SE_ANY: Final[str] = r"\penalty1000{}"
-_SE_PUNCT: Final[str] = r"\penalty500{}"
-_ALLOWBREAK: Final[str] = r"\allowbreak{}"
-
-_SEPS: Final[Mapping[str, bool]] = {
-    "-": True,
-    "/": True,
-    "=": True,
-    r"\_": True,
-    "(": True,
-    "[": True,
-    r"\{": True,
-    r"\textbackslash{}": True,
-    ",": True,
-    ":": True,
-    ";": True,
-    ".": True,
-    "!": True,
-    "?": True,
-}
-
-
-def _tokenize(escaped: str) -> list[str]:
-    """Split an escaped LaTeX string into individual tokens / commands."""
-    tokens: list[str] = []
-    i = 0
-    length = len(escaped)
-    while i < length:
-        tok = ""
-        c = escaped[i]
-        if c == "\\":
-            j = i + 1
-            if j < length and escaped[j].isalpha():
-                k = j
-                while k < length and escaped[k].isalpha():
-                    k += 1
-                tok = escaped[i:k]
-                rest = escaped[k:]
-                if rest.startswith("{"):
-                    close = rest.find("}", 1)
-                    if close != -1:
-                        tok += rest[: close + 1]
-            else:
-                tok = escaped[i : i + 2]
-        else:
-            tok = c
-        tokens.append(tok)
-        i += len(tok) if tok else 1
-    return tokens
-
-
-def _is_wide_char(tok: str) -> bool:
-    """Return ``True`` when a token starts with a non-ASCII (wide/CJK) character."""
-    return bool(tok) and ord(tok[0]) >= 224
-
-
-def _breakable_text(escaped: str) -> str:
-    """Insert break opportunities into escaped plain text."""
-    out: list[str] = []
-    for tok in _tokenize(escaped):
-        if tok == " " or _is_wide_char(tok):
-            out.append(tok)
-            out.append(_ALLOWBREAK)
-        elif tok in _SEPS:
-            out.append(tok)
-            out.append(_SE_PUNCT)
-        else:
-            out.append(tok)
-    return "".join(out)
-
-
-def _breakable_heading(escaped: str) -> str:
-    """Heading serialization: break at spaces (and wide chars), nowhere else."""
-    out: list[str] = []
-    for tok in _tokenize(escaped):
-        out.append(tok)
-        if tok == " " or _is_wide_char(tok):
-            out.append(_ALLOWBREAK)
-    return "".join(out)
-
-
-_HEADING_CODE_BREAKS: Final[Mapping[str, bool]] = {
-    "-": True,
-    "/": True,
-    "=": True,
-    r"\_": True,
-    r"\textbackslash{}": True,
-}
-
-
-def _breaks_at_spaces_only(latex: str) -> str:
-    """Remove punctuation/any break penalties, leaving space breaks (H6 titles)."""
-    return latex.replace(_SE_PUNCT, "").replace(_SE_ANY, "")
-
-
-_SYMBOL_BLOCKS: Final[tuple[tuple[int, int], ...]] = (
-    (0x2190, 0x21FF),
-    (0x2200, 0x22FF),
-    (0x2300, 0x23FF),
-    (0x25A0, 0x25FF),
-    (0x2600, 0x26FF),
-    (0x2700, 0x27BF),
-    (0x2B00, 0x2BFF),
-    (0x1F300, 0x1F5FF),
-    (0x1F600, 0x1F64F),
-    (0x1F680, 0x1F6FF),
-    (0x1F700, 0x1F77F),
-    (0x1F900, 0x1F9FF),
+_QUOTES_TRANSLATION: Final[Mapping[int, str]] = str.maketrans(
+    {0x201C: '"', 0x201D: '"', 0x2018: "'", 0x2019: "'", 0xFE0F: None}
+)
+_VARIATION_SELECTOR_RE: Final[re.Pattern[str]] = re.compile(r"️|&#x[fF][eE]0[fF];")
+_RUBY_RE: Final[re.Pattern[str]] = re.compile(
+    r"<ruby\b[^>]*>(.*?)</ruby>", re.DOTALL | re.IGNORECASE
+)
+_RUBY_INNER_RE: Final[re.Pattern[str]] = re.compile(
+    r"([^<]+)<rp>\(</rp><rt>([^<]+)</rt><rp>\)</rp>", re.DOTALL | re.IGNORECASE
 )
 
 
-def _is_symbol(ch: str) -> bool:
-    """Return whether character is a symbol."""
-    n = ord(ch)
-    return any(start <= n <= end for start, end in _SYMBOL_BLOCKS)
-
-
-def _char_class(ch: str) -> str:
-    """Classify ``ch`` as ``latin``, ``symbol``, ``ja`` or ``kr``."""
-    n = ord(ch)
-    if n < 0x80:
-        return "latin"
-    if _is_symbol(ch):
-        return "symbol"
-    if 0x3040 <= n <= 0x30FF or 0x31F0 <= n <= 0x31FF or 0xFF66 <= n <= 0xFF9F:
-        return "ja"
-    if 0x1100 <= n <= 0x11FF or 0x3130 <= n <= 0x318F or 0xAC00 <= n <= 0xD7A3:
-        return "kr"
-    return "latin"
-
-
-def _wrap_scripts(text: str, mode: str = "body") -> str:
-    """Escape ``text`` and wrap CJK / symbol runs in their font commands."""
-    out: list[str] = []
-    buf = ""
-    cls = "latin"
-
-    def flush() -> None:
-        """Flush buffered content."""
-        nonlocal buf
-        if not buf:
-            return
-        if cls == "latin":
-            escaped = _latex_escape_chars(buf)
-            if mode == "heading":
-                piece = _breakable_heading(escaped)
-            elif mode == "nobreak":
-                piece = escaped
-            else:
-                piece = _breakable_text(escaped)
-            out.append(piece)
-        elif cls == "symbol":
-            out.append(r"{\symbolfont{" + buf + "}}")
-        elif cls == "ja":
-            out.append(r"{\cjkja{" + buf + "}}")
-        elif cls == "kr":
-            out.append(r"{\cjkkr{" + buf + "}}")
-        buf = ""
-
-    for ch in text:
-        c = _char_class(ch)
-        if c != cls:
-            flush()
-            cls = c
-        buf += ch
-    flush()
-    return "".join(out)
-
-
-_WS_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
-
-
-def _render_text_run(text: str, mode: str = "body") -> str:
-    """Render one plain-text run according to ``mode``."""
-    if not text:
+def _latex_escape(value: str) -> str:
+    """Escape LaTeX special characters so the string is safe for PDF metadata."""
+    if not value:
         return ""
-    if "\xa0" in text:
-        pieces = [_render_text_run(piece, mode) for piece in text.split("\xa0")]
-        return r"\nobreakspace{}".join(pieces)
-    text = _WS_RE.sub(" ", text)
-    if not text:
-        return ""
-    if text == " ":
-        return " "
-    return _wrap_scripts(text, mode)
-
-
-def _soul_escape_code(text: str) -> str:
-    """Escape code and protect scanner-fragile commands."""
-    escaped = _latex_escape_code(text)
-    for command in (r"\_", r"\%", r"\#", r"\&", r"\$", r"\{", r"\}", r"\{}"):
-        if command == r"\{}":
-            continue
-        escaped = escaped.replace(command, command + "{}")
-    return escaped
-
-
-def _render_code_span(text: str, mode: str = "body") -> str:
-    """Render inline code with solid gray background and CSS breaks."""
-    if mode == "nobreak":
-        return r"\texttt{" + _latex_escape_code(text) + "}"
-    rendered = r"\codehl{\texttt{" + _soul_escape_code(text) + "}}"
-    if mode == "heading":
-        return r"\texorpdfstring{" + rendered + "}{" + _latex_escape_chars(text) + "}"
-    return rendered
-
-
-def escape_url(url: str) -> str:
-    r"""Escape characters that are special inside a LaTeX ``\href`` target."""
-    return url.replace("%", r"\%").replace("#", r"\#")
-
-
-def _percent_decode(s: str) -> str:
-    """Decode ``%20``-style percent escapes in an image source."""
-    return unquote(s)
-
-
-def _image_path(src: str) -> str:
-    """Return a LaTeX-safe include path for local image ``src``."""
-    decoded = _percent_decode(src)
-    return decoded.replace("%", r"\%")
-
-
-def _render_image(node: _Element) -> str:
-    r"""Render one ``<img>`` as an in-flow scaled ``\includegraphics``."""
-    src = node.attrs.get("src", "") or ""
-    alt = _latex_escape_chars(node.attrs.get("alt", "") or "")
-    if not src:
-        return ""
-    if src.startswith("data:"):
-        return r"{\itshape [" + (alt or "image") + "]}"
-    if src.startswith(("http://", "https://")):
-        return r"{\itshape [" + (alt or "image") + "]}"
-    safe_src = _image_path(src)
-    return (
-        r"\includegraphics[max width=\linewidth,max height=\dimexpr\textheight-1pt\relax,keepaspectratio,alt={"
-        + alt
-        + "}]{"
-        + safe_src
-        + "}"
-    )
-
-
-def lang_to_cjk_key(lang: str | None) -> str:
-    """Map a BCP 47 language tag to one of the CJK font keys."""
-    if not lang:
-        return "ja"
-    lang = lang.lower()
-    if lang.startswith("zh"):
-        if lang in ("zh-hk", "zh-hant-hk") or lang.startswith(
-            ("zh-hant", "zh-tw", "zh-mo")
-        ):
-            return "hk" if "hk" in lang else "tw"
-        return "cn"
-    if lang.startswith("ko"):
-        return "kr"
-    return "ja"
-
-
-def _cjk_key_for_lang(lang: str | None) -> str:
-    """Map a language code to ``ja``/``cn``/``tw``/``hk``/``kr`` (pandoc-compatible)."""
-    return lang_to_cjk_key(lang)
-
-
-def strict_cjk_key(lang: str | None) -> str | None:
-    """Return a CJK mono key only when ``lang`` denotes a supported CJK script."""
-    if not lang:
-        return None
-    lang = lang.lower()
-    if lang.startswith("ja"):
-        return "ja"
-    if lang.startswith("ko"):
-        return "kr"
-    if lang.startswith("zh"):
-        if "hk" in lang:
-            return "hk"
-        if lang.startswith("zh-hant") or "tw" in lang or "mo" in lang:
-            return "tw"
-        return "cn"
-    return None
-
-
-def _cjk_mono_wrap(body: str, key: str | None) -> str:
-    """Wrap ``body`` in the matching CJK mono font command, if any."""
-    if not key:
-        return body
-    macro = CJK_MONO_FONT_MACROS.get(key, "cjkmja")
-    return "{" + "\\" + macro + "{" + body + "}}"
-
-
-def _cjk_wrap(body: str, key: str | None) -> str:
-    """Wrap ``body`` in the matching CJK proportional font command, if any."""
-    if not key:
-        return body
-    macro = CJK_FONT_MACROS.get(key, "cjkja")
-    return "{" + "\\" + macro + "{" + body + "}}"
+    return _LATEX_SPECIAL_CHARS_RE.sub(lambda m: _LATEX_REPLACEMENTS[m.group(1)], value)
 
 
 def _make_hypersetup(metadata: DocumentMetadata) -> str:
-    r"""Build a ``\hypersetup`` hook from the document's PDF metadata fields."""
+    """Build a ``\\hypersetup`` hook from the document's PDF metadata fields."""
     mapping = {
         "title": "pdftitle",
         "author": "pdfauthor",
@@ -717,8 +1220,8 @@ def _make_running_header(metadata: DocumentMetadata) -> str:
 def _build_fallback_chain(
     chain: Sequence[str], cmd_factory: Callable[[str], str]
 ) -> str:
-    r"""Build a nested ``\IfFontExistsTF`` fallback chain over the font names."""
-    unique_chain = list(dict.fromkeys(name for name in chain if name))
+    """Build a nested ``\\IfFontExistsTF`` fallback chain over the font names."""
+    unique_chain = list(dict.fromkeys(chain))
     if not unique_chain:
         return ""
     if len(unique_chain) == 1:
@@ -733,15 +1236,134 @@ def _build_fallback_chain(
 
 
 def _guard_font_set(set_command: str, chain: list[str]) -> str:
-    r"""Emit a font-setting command guarded by an ``\IfFontExistsTF`` fallback chain."""
+    """Emit a font-setting command guarded by an ``\\IfFontExistsTF`` fallback chain."""
     return _build_fallback_chain(chain, lambda name: f"\\{set_command}{{{name}}}")
 
 
 def _guard_new_cjk_family(family: str, chain: list[str]) -> str:
-    r"""Emit a ``\newCJKfontfamily`` declaration guarded by a fallback chain."""
+    """Emit a ``\\newCJKfontfamily`` declaration guarded by a fallback chain."""
     return _build_fallback_chain(
         chain, lambda name: f"\\newCJKfontfamily{{\\{family}}}{{{name}}}"
     )
+
+
+def _cjk_key_for_lang(lang: str | None) -> str:
+    """Map a language code to one of the CJK font keys (``ja``, ``cn``, ``tw``, ``hk``, ``kr``)."""
+    lang = (lang or "").lower()
+    if lang.startswith("zh"):
+        if lang in ("zh-hk", "zh-hant-hk") or lang.startswith(
+            ("zh-hant", "zh-tw", "zh-mo")
+        ):
+            return "hk" if "hk" in lang else "tw"
+        return "cn"
+    return "kr" if lang.startswith("ko") else "ja"
+
+
+# ===========================================================================
+# HTML Sanitization & Post-Processing Pipeline
+# ===========================================================================
+
+
+def _resolve_image_src(html: str, source_dir: str) -> str:
+    """Resolve relative image ``src`` paths against ``source_dir``, keeping absolute URLs."""
+
+    def _abs(m: re.Match[str]) -> str:
+        """Rewrite one ``src`` attribute, resolving it unless it is already absolute."""
+        src = m.group(1)
+        if src.startswith(("http://", "https://", "data:", "/")):
+            return m.group(0)
+        return m.group(0).replace(
+            f'src="{src}"', f'src="{os.path.normpath(os.path.join(source_dir, src))}"'
+        )
+
+    return re.sub(r'<img\b[^>]*?\bsrc="([^"]+)"', _abs, html)
+
+
+def _strip_footnote_backref(html: str) -> str:
+    """Remove footnote back-reference links from the generated HTML."""
+    return re.sub(
+        r'\s*<a\b[^>]*class="footnote-backref"[^>]*>.*?</a>', "", html, flags=re.DOTALL
+    )
+
+
+def _strip_image_titles(html: str) -> str:
+    """Remove ``title`` attributes from image tags."""
+    return re.sub(
+        r'(<img\b[^>]*?)\s+title="[^"]*"([^>]*>)', r"\1\2", html, flags=re.IGNORECASE
+    )
+
+
+def _normalize_quotes(html: str) -> str:
+    """Replace fancy typographic quotes with straight ASCII equivalents."""
+    html = html.replace("&ldquo;", '"').replace("&rdquo;", '"')
+    html = html.replace("&lsquo;", "'").replace("&rsquo;", "'")
+    return html.translate(_QUOTES_TRANSLATION)
+
+
+def _strip_variation_selectors(html: str) -> str:
+    """Remove Unicode variation selectors (e.g. emoji presentation chars) from the HTML."""
+    return _VARIATION_SELECTOR_RE.sub("", html.translate(_QUOTES_TRANSLATION))
+
+
+def _ruby_to_span(html: str) -> str:
+    """Rewrite ``<ruby>`` ruby markup into a ``<span class="ruby" rt="...">`` form."""
+
+    def _convert_ruby(m: re.Match[str]) -> str:
+        """Rewrite one ``<ruby>`` match or pass it through unchanged if it has no pair."""
+        match = _RUBY_INNER_RE.match(m.group(1).strip())
+        return (
+            f'<span class="ruby" rt="{match.group(2)}">{match.group(1)}</span>'
+            if match
+            else m.group(0)
+        )
+
+    return _RUBY_RE.sub(_convert_ruby, html)
+
+
+_CHECKBOX_INPUT_RE: Final[re.Pattern[str]] = re.compile(
+    r'<input\b[^>]*type="checkbox"[^>]*>', re.IGNORECASE
+)
+
+
+def _checkbox_to_span(html: str) -> str:
+    """Rewrite task-list ``<input type="checkbox">`` into a lang-safe ``span``.
+
+    Pandoc's HTML reader drops the empty ``<input>`` void element, so the checkbox
+    would vanish before reaching the Lua filter. Converting it to a ``<span
+    class="task-check" data-checked="...">`` (with placeholder content) preserves it
+    so the filter can render a checked/unchecked box.
+    """
+
+    def _convert(m: re.Match[str]) -> str:
+        """Emit the lang-safe checkbox ``span`` for one ``<input>`` match."""
+        state = "1" if re.search(r"\bchecked\b", m.group(0), re.IGNORECASE) else "0"
+        return f'<span class="task-check" data-checked="{state}">&#xa0;</span>'
+
+    return _CHECKBOX_INPUT_RE.sub(_convert, html)
+
+
+def _h6_to_bold_italic_para(html: str) -> str:
+    """Turn ``<h6>`` headings into a sans bold-italic paragraph via a ``class="h6"`` span."""
+    pattern = r"<h6\b([^>]*)>(.*?)</h6>"
+    id_pattern = re.compile(r'\bid="([^"]*)"')
+
+    def _convert(m: re.Match[str]) -> str:
+        """Emit one ``h6`` paragraph, keeping any heading ID as an anchor target."""
+        idm = id_pattern.search(m.group(1))
+        anchor = f'<a id="{idm.group(1)}"></a>' if idm else ""
+        return f'{anchor}<p><span class="h6">{m.group(2)}</span></p>'
+
+    return re.sub(pattern, _convert, html, flags=re.DOTALL | re.IGNORECASE)
+
+
+def _is_html(text: str) -> bool:
+    """Return ``True`` if the input looks like raw HTML (starts with ``<``)."""
+    return text.strip().startswith("<")
+
+
+def _is_full_document(html: str) -> bool:
+    """Return ``True`` if the input is a complete HTML document."""
+    return bool(_FULL_DOC_RE.match(html))
 
 
 def _cjk_family_name(key: str) -> str:
@@ -754,6 +1376,46 @@ def _cjk_mono_family_name(key: str) -> str:
     return f"cjkm{key}"
 
 
+def _strip_metadata_tags(html: str) -> str:
+    """Remove ``<title>`` and ``<meta>`` tags from the HTML."""
+    html = re.sub(r"<title[^>]*>.*?</title>", "", html, flags=re.DOTALL | re.IGNORECASE)
+    return re.sub(r"<meta[^>]*>", "", html, flags=re.IGNORECASE)
+
+
+# ===========================================================================
+# Document Assembly
+# ===========================================================================
+
+
+def _extract_metadata(html: str) -> DocumentMetadata:
+    """Parse the document title and meta fields into a :class:`DocumentMetadata`."""
+    raw_metadata: dict[str, str] = {}
+    title_match = _TITLE_RE.search(html)
+    if title_match:
+        raw_metadata["title"] = title_match.group(1).strip()
+    for key, pattern in _META_RE.items():
+        match = pattern.search(html)
+        if match:
+            raw_metadata[key] = match.group(1).strip()
+    return DocumentMetadata.from_dict(raw_metadata)
+
+
+def _wrap_html(body: str, lang: str, config: FontConfig) -> str:
+    """Wrap a fragment in a minimal HTML document shell with injected CSS."""
+    return f'<!DOCTYPE html>\n<html lang="{lang}">\n<head>\n<meta charset="utf-8">\n<style>\n{generate_css(config)}\n</style>\n</head>\n<body>\n{body}\n</body>\n</html>'
+
+
+def _inject_css(full_html: str, config: FontConfig) -> str:
+    """Inject the generated CSS ``<style>`` block into the document ``<head>``."""
+    return re.sub(
+        r"<head>",
+        f"<head>\n<style>\n{generate_css(config)}\n</style>",
+        full_html,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+
+
 def _make_latex_header(
     config: FontConfig,
     cjk_fonts: Mapping[str, str],
@@ -761,12 +1423,9 @@ def _make_latex_header(
     pdf_metadata: DocumentMetadata | None = None,
     page_layout: str | None = DEFAULT_PAGE_LAYOUT,
 ) -> str:
-    """Assemble the full LaTeX header for XeLaTeX."""
+    """Assemble the full LaTeX header (preamble, fonts, page layout and metadata) for XeLaTeX."""
     metadata = pdf_metadata or DocumentMetadata()
-    font_settings = (
-        f"{_guard_font_set('setmainfont', [config.main])}\n"
-        f"{_guard_font_set('setmonofont', [config.mono])}"
-    )
+    font_settings = f"{_guard_font_set('setmainfont', [config.main])}\n{_guard_font_set('setmonofont', [config.mono])}"
 
     cjk_families = "\n".join(
         _guard_new_cjk_family(
@@ -796,221 +1455,142 @@ def _make_latex_header(
     )
 
 
-def _make_latex_document(body: str, header: str, page_layout: str | None = None) -> str:
-    """Assemble a complete standalone XeLaTeX document."""
-    return (
-        f"\\documentclass[11pt,{PAGE_PAPER_FORMAT}]{{article}}\n"
-        + header
-        + "\n\\begin{document}\n"
-        + body
-        + "\n\\end{document}\n"
-    )
-
-
-_FULL_DOC_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*<(?:!doctype html|html(?:\s|>))", re.IGNORECASE
-)
-_HTML_LANG_RE: Final[re.Pattern[str]] = re.compile(
-    r'<html[^>]*\blang="([^"]*)"', re.IGNORECASE
-)
-_TITLE_RE: Final[re.Pattern[str]] = re.compile(
-    r"<title>(.*?)</title>", re.DOTALL | re.IGNORECASE
-)
-
-_META_RE: Final[Mapping[str, re.Pattern[str]]] = {
-    "author": re.compile(
-        r'<meta\s+[^>]*name="author"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
-    ),
-    "description": re.compile(
-        r'<meta\s+[^>]*name="description"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
-    ),
-    "keywords": re.compile(
-        r'<meta\s+[^>]*name="keywords"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
-    ),
-    "published": re.compile(
-        r'<meta\s+[^>]*name="published"[^>]*content="([^"]*)"[^>]*>', re.IGNORECASE
-    ),
-}
-
-_QUOTES_TRANSLATION: Final[Mapping[int, str | None]] = str.maketrans(
-    {0x201C: '"', 0x201D: '"', 0x2018: "'", 0x2019: "'", 0xFE0F: None}
-)
-_VARIATION_SELECTOR_RE: Final[re.Pattern[str]] = re.compile(r"️|&#x[fF][eE]0[fF];")
-_RUBY_RE: Final[re.Pattern[str]] = re.compile(
-    r"<ruby\b[^>]*>(.*?)</ruby>", re.DOTALL | re.IGNORECASE
-)
-_RUBY_INNER_RE: Final[re.Pattern[str]] = re.compile(
-    r"([^<]+)<rp>\(</rp><rt>([^<]+)</rt><rp>\)</rp>", re.DOTALL | re.IGNORECASE
-)
-
-
-def _resolve_image_src(html: str, source_dir: str) -> str:
-    """Resolve relative image ``src`` paths against ``source_dir``, keeping absolute URLs."""
-
-    def _abs(m: re.Match[str]) -> str:
-        """Resolve image source path."""
-        src = m.group(1)
-        if src.startswith(("http://", "https://", "data:", "/")):
-            return m.group(0)
-        return m.group(0).replace(
-            f'src="{src}"', f'src="{os.path.normpath(os.path.join(source_dir, src))}"'
+def _write_lua_filter(
+    path: str, cjk_fonts: Mapping[str, str], main_cjk_key: str
+) -> None:
+    """Render and write the Lua filter template to ``path`` using the main CJK font."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(
+            _FULL_LUA_FILTER_TEMPLATE.substitute(ruby_cjk_font=cjk_fonts[main_cjk_key])
         )
 
-    return re.sub(r'<img\b[^>]*?\bsrc="([^"]+)"', _abs, html)
 
+def _strip_benign_warnings(stderr: str) -> str:
+    """Drop harmless ``hyperref`` warnings about undefined TOC link targets.
 
-def _strip_footnote_backref(html: str) -> str:
-    """Remove footnote back-reference links from the generated HTML."""
-    return re.sub(
-        r'\s*<a\b[^>]*class="footnote-backref"[^>]*>.*?</a>', "", html, flags=re.DOTALL
+    ``markdown2html5-base`` emits heading IDs only for explicit ``{#id}``
+    markers (``## … {#toc}``). Links to headings without such a marker have no
+    matching target in the HTML either, and pandoc surfaces one warning per
+    dead TOC entry. The PDF output is unaffected (the link text still
+    renders), so these warnings are filtered out.
+    """
+    lines = stderr.splitlines()
+    skipped = (
+        r".*LaTeX Warning: Hyper reference.*",
+        r".*undefined on input.*",
+        r".*There were undefined references.*",
+        # wrapped continuation lines of a suppressed "Hyper reference" warning
+        r"^\s+on input line \d+\.$",
+        r"^\s+line \d+\.$",
+    )
+    return "\n".join(
+        line
+        for line in lines
+        if not any(re.match(pattern, line) for pattern in skipped)
     )
 
 
-def _strip_image_titles(html: str) -> str:
-    """Remove ``title`` attributes from image tags."""
-    return re.sub(
-        r"(<img\b[^>]*?)\s+title=\"[^\"]*\"([^>]*>)", r"\1\2", html, flags=re.IGNORECASE
-    )
+def _pandoc_html_to_pdf(
+    html_path: str,
+    pdf_path: str,
+    *,
+    metadata: DocumentMetadata | None = None,
+    config: FontConfig,
+    cjk_fonts: Mapping[str, str],
+    main_cjk_key: str,
+    cwd: str | None = None,
+    page_layout: str | None = DEFAULT_PAGE_LAYOUT,
+) -> None:
+    """Convert the given HTML file to a PDF by running pandoc with the XeLaTeX engine.
 
+    ``cwd`` is the working directory for the pandoc/xelatex subprocess; set it to
+    the document's source directory so relative image paths resolve correctly.
+    ``page_layout`` selects the page orientation; see :func:`_geometry_options`.
+    """
+    header = _make_latex_header(config, cjk_fonts, main_cjk_key, metadata, page_layout)
 
-def _normalize_quotes(html: str) -> str:
-    """Replace fancy typographic quotes with straight ASCII equivalents."""
-    parts = re.split(r"(<[^>]+>)", html)
-    out: list[str] = []
-    for part in parts:
-        if part.startswith("<") and part.endswith(">"):
-            out.append(part)
-            continue
-        part = part.replace("&ldquo;", '"').replace("&rdquo;", '"')
-        part = part.replace("&lsquo;", "'").replace("&rsquo;", "'")
-        out.append(part.translate(_QUOTES_TRANSLATION))
-    return "".join(out)
+    # Write the header and Lua filter to temp files so pandoc can reference them
+    with (
+        tempfile.NamedTemporaryFile(
+            mode="w", suffix=".tex", delete=False, encoding="utf-8"
+        ) as tex_f,
+        tempfile.NamedTemporaryFile(
+            mode="w", suffix=".lua", delete=False, encoding="utf-8"
+        ) as lua_f,
+    ):
+        header_path, lua_filter_path = tex_f.name, lua_f.name
+        tex_f.write(header)
+        tex_f.flush()
+        _write_lua_filter(lua_filter_path, cjk_fonts, main_cjk_key)
+        lua_f.flush()
 
-
-def _strip_variation_selectors(html: str) -> str:
-    """Remove Unicode variation selectors (e.g. emoji presentation chars)."""
-    return _VARIATION_SELECTOR_RE.sub("", html.translate(_QUOTES_TRANSLATION))
-
-
-def _ruby_to_span(html: str) -> str:
-    """Rewrite ``<ruby>`` ruby markup into a ``<span class="ruby" rt="...">`` form."""
-
-    def _convert_ruby(m: re.Match[str]) -> str:
-        """Convert ruby match."""
-        match = _RUBY_INNER_RE.match(m.group(1).strip())
-        return (
-            f'<span class="ruby" rt="{match.group(2)}">{match.group(1)}</span>'
-            if match
-            else m.group(0)
+    try:
+        cmd = [
+            "pandoc",
+            html_path,
+            "-o",
+            pdf_path,
+            "--pdf-engine=xelatex",
+            "--variable=fontsize:12pt",
+            "-H",
+            header_path,
+            "--lua-filter",
+            lua_filter_path,
+        ]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, cwd=cwd
         )
-
-    return _RUBY_RE.sub(_convert_ruby, html)
-
-
-_CHECKBOX_INPUT_RE: Final[re.Pattern[str]] = re.compile(
-    r"<input\b[^>]*type=\"checkbox\"[^>]*>", re.IGNORECASE
-)
-
-
-def _checkbox_to_span(html: str) -> str:
-    """Rewrite task-list ``<input type="checkbox">`` into a lang-safe ``span``."""
-
-    def _convert(m: re.Match[str]) -> str:
-        """Convert checkbox match."""
-        state = "1" if re.search(r"\bchecked\b", m.group(0), re.IGNORECASE) else "0"
-        return f'<span class="task-check" data-checked="{state}">&#xa0;</span>'
-
-    return _CHECKBOX_INPUT_RE.sub(_convert, html)
-
-
-def _h6_to_bold_italic_para(html: str) -> str:
-    """Turn ``<h6>`` headings into a sans bold-italic paragraph via ``class="h6"``."""
-    pattern = r"<h6\b([^>]*)>(.*?)</h6>"
-    id_pattern = re.compile(r'\bid="([^"]*)"')
-
-    def _convert(m: re.Match[str]) -> str:
-        """Convert H6 match."""
-        idm = id_pattern.search(m.group(1))
-        anchor = f'<a id="{idm.group(1)}"></a>' if idm else ""
-        return f'{anchor}<p class="h6">{m.group(2)}</p>'
-
-    return re.sub(pattern, _convert, html, flags=re.DOTALL | re.IGNORECASE)
-
-
-def _is_html(text: str) -> bool:
-    """Return ``True`` if the input looks like raw HTML (starts with ``<``)."""
-    return text.strip().startswith("<")
-
-
-def _is_full_document(html: str) -> bool:
-    """Return ``True`` if the input is a complete HTML document."""
-    return bool(_FULL_DOC_RE.match(html))
-
-
-def _strip_metadata_tags(html: str) -> str:
-    """Remove ``<title>`` and ``<meta>`` tags from the HTML."""
-    html = re.sub(r"<title[^>]*>.*?</title>", "", html, flags=re.DOTALL | re.IGNORECASE)
-    return re.sub(r"<meta[^>]*>", "", html, flags=re.IGNORECASE)
-
-
-def _extract_metadata(html: str) -> DocumentMetadata:
-    """Parse the document title and meta fields into a :class:`DocumentMetadata`."""
-    raw_metadata: dict[str, str] = {}
-    title_match = _TITLE_RE.search(html)
-    if title_match:
-        raw_metadata["title"] = unescape(title_match.group(1).strip())
-    for key, pattern in _META_RE.items():
-        match = pattern.search(html)
-        if match:
-            raw_metadata[key] = unescape(match.group(1).strip())
-    return DocumentMetadata.from_dict(raw_metadata)
-
-
-def _extract_lang(html: str) -> str | None:
-    """Read the ``lang`` attribute from the document's ``<html>`` tag, if present."""
-    match = _HTML_LANG_RE.search(html)
-    return match.group(1).strip() if match else None
-
-
-def _wrap_html(body: str, lang: str, config: FontConfig) -> str:
-    """Wrap a fragment in a minimal HTML document shell."""
-    return (
-        '<!DOCTYPE html>\n<html lang="'
-        + lang
-        + '">\n<head>\n<meta charset="utf-8">\n</head>\n<body>\n'
-        + body
-        + "\n</body>\n</html>"
-    )
-
-
-_BLOCK_LANG_TAGS: Final[set[str]] = {
-    "p",
-    "li",
-    "dt",
-    "dd",
-    "td",
-    "th",
-    "figcaption",
-    "blockquote",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "div",
-    "figure",
-}
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"pandoc failed: {result.stderr.strip() or result.stdout.strip() or 'code ' + str(result.returncode)}"
+            )
+        if result.stderr:
+            print(_strip_benign_warnings(result.stderr), file=sys.stderr)
+    finally:
+        if os.path.exists(header_path):
+            os.unlink(header_path)
+        if os.path.exists(lua_filter_path):
+            os.unlink(lua_filter_path)
 
 
 def _wrap_block_lang(html: str) -> str:
-    """Wrap CJK block contents in a ``<span lang>`` so per-block langs survive."""
+    """Wrap the inner content of any block with a CJK ``lang`` in a ``<span lang>``.
+
+    Pandoc only exposes a ``lang`` attribute to the Lua filter on inline ``Span``
+    elements, dropping it on block elements such as ``p``, ``li`` and
+    ``blockquote``. Nesting a ``<span lang=...>`` around the content preserves the
+    language so the filter can select the matching CJK font (matching the CSS
+    ``span[lang="*"]`` rules on any element, including blocks).
+    """
+    cjk_langs = ("ja", "zh-", "zh_", "ko")
+    block_tags = {
+        "p",
+        "li",
+        "dt",
+        "dd",
+        "td",
+        "th",
+        "figcaption",
+        "blockquote",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "div",
+        "figure",
+    }
+
+    def _is_cjk(lang: str | None) -> bool:
+        """Return ``True`` if the language code selects a CJK script."""
+        return bool(lang) and any(lang.lower().startswith(c) for c in cjk_langs)
 
     class _LangRewriter(HTMLParser):
-        """Rewrite per-language blocks."""
+        """Re-emit HTML verbatim, wrapping CJK block content in ``<span lang>`` tags."""
 
         def __init__(self) -> None:
-            """Initialize instance."""
+            """Start an empty rewrite buffer with entity conversion left to us."""
             super().__init__(convert_charrefs=False)
             self.out: list[str] = []
             self._stack: list[tuple[str, str | None]] = []
@@ -1019,11 +1599,11 @@ def _wrap_block_lang(html: str) -> str:
         def handle_starttag(
             self, tag: str, attrs: list[tuple[str, str | None]]
         ) -> None:
-            """Handle starttag."""
+            """Re-emit an opening tag, opening a ``<span lang>`` for CJK blocks."""
             self._emit_raw("<", tag, self._attrs_string(attrs), ">")
             if not self._is_void(tag):
                 lang = self._attr(attrs)
-                if tag.lower() in _BLOCK_LANG_TAGS and _is_cjk(lang):
+                if tag.lower() in block_tags and _is_cjk(lang):
                     self.out.append(f'<span lang="{lang}">')
                     self._wraps.append(True)
                 else:
@@ -1033,15 +1613,16 @@ def _wrap_block_lang(html: str) -> str:
         def handle_startendtag(
             self, tag: str, attrs: list[tuple[str, str | None]]
         ) -> None:
-            """Handle startendtag."""
+            """Re-emit a self-closing tag unchanged."""
             self._emit_raw("<", tag, self._attrs_string(attrs), "/>")
 
         def handle_endtag(self, tag: str) -> None:
-            """Handle endtag."""
+            """Re-emit a closing tag, closing any ``<span lang>`` opened for it."""
             if self._stack:
                 pop_tag, _ = self._stack.pop()
                 wrapped = self._wraps.pop() if self._wraps else False
                 while pop_tag != tag and self._stack:
+                    # tolerate mismatched nesting: close any unclosed lang wraps
                     pop_tag, _ = self._stack.pop()
                     was_wrapped = self._wraps.pop() if self._wraps else False
                     if was_wrapped:
@@ -1053,28 +1634,20 @@ def _wrap_block_lang(html: str) -> str:
             self.out.append(f"</{tag}>")
 
         def handle_data(self, data: str) -> None:
-            """Handle data."""
+            """Copy text content through verbatim."""
             self.out.append(data)
 
         def handle_entityref(self, name: str) -> None:
-            """Handle entityref."""
+            """Re-emit a named character reference in its original form."""
             self.out.append(f"&{name};")
 
         def handle_charref(self, name: str) -> None:
-            """Handle charref."""
+            """Re-emit a numeric character reference in its original form."""
             self.out.append(f"&#{name};")
-
-        def handle_comment(self, data: str) -> None:
-            """Handle comment."""
-            self.out.append(f"<!--{data}-->")
-
-        def handle_decl(self, decl: str) -> None:
-            """Handle decl."""
-            self.out.append(f"<!{decl}>")
 
         @staticmethod
         def _attr(attrs: list[tuple[str, str | None]]) -> str | None:
-            """Return attr."""
+            """Return the ``lang`` attribute value, or ``None`` when it is absent."""
             for k, v in attrs:
                 if k == "lang":
                     return v
@@ -1082,12 +1655,27 @@ def _wrap_block_lang(html: str) -> str:
 
         @staticmethod
         def _is_void(tag: str) -> bool:
-            """Return whether void."""
-            return tag in _VOID_TAGS
+            """Return ``True`` for HTML void elements, which never open a span."""
+            return tag in {
+                "area",
+                "base",
+                "br",
+                "col",
+                "embed",
+                "hr",
+                "img",
+                "input",
+                "link",
+                "meta",
+                "param",
+                "source",
+                "track",
+                "wbr",
+            }
 
         @staticmethod
         def _attrs_string(attrs: list[tuple[str, str | None]]) -> str:
-            """Return attrs string."""
+            """Render an attribute list back to source form, preserving bare names."""
             parts = []
             for k, v in attrs:
                 if v is None:
@@ -1097,7 +1685,7 @@ def _wrap_block_lang(html: str) -> str:
             return (" " + " ".join(parts)) if parts else ""
 
         def _emit_raw(self, *parts: str) -> None:
-            """Return emit raw."""
+            """Append one raw fragment built by joining ``parts``."""
             self.out.append("".join(parts))
 
     rewriter = _LangRewriter()
@@ -1106,16 +1694,7 @@ def _wrap_block_lang(html: str) -> str:
     return "".join(rewriter.out)
 
 
-def _is_cjk(lang: str | None) -> bool:
-    """Return ``True`` if the language code selects a CJK script."""
-    if not lang:
-        return False
-    lowered = lang.lower()
-    if lowered.startswith(("ja", "ko")):
-        return True
-    return lowered.startswith("zh")
-
-
+# Ordered HTML post-processing transforms, applied in sequence to the full document.
 _HTML_TRANSFORMS: Final[tuple[Callable[[str], str], ...]] = (
     _normalize_quotes,
     _strip_footnote_backref,
@@ -1131,10 +1710,10 @@ _HTML_TRANSFORMS: Final[tuple[Callable[[str], str], ...]] = (
 def _process_html(
     html_body: str, source_dir: str | None, lang: str, config: FontConfig
 ) -> tuple[str, DocumentMetadata]:
-    """Run the HTML post-processing pipeline and return document + metadata."""
+    """Run the HTML post-processing pipeline and return the document plus its metadata."""
     if _is_full_document(html_body):
         metadata = _extract_metadata(html_body)
-        full = _strip_metadata_tags(html_body)
+        full = _inject_css(_strip_metadata_tags(html_body), config)
     else:
         metadata = DocumentMetadata()
         full = _wrap_html(html_body, lang, config)
@@ -1146,999 +1725,15 @@ def _process_html(
     return full, metadata
 
 
-_VOID_TAGS: Final[set[str]] = {
-    "area",
-    "base",
-    "br",
-    "col",
-    "embed",
-    "hr",
-    "img",
-    "input",
-    "link",
-    "meta",
-    "param",
-    "source",
-    "track",
-    "wbr",
-}
-
-_IGNORED_TAGS: Final[set[str]] = {
-    "head",
-    "style",
-    "script",
-    "title",
-    "meta",
-    "link",
-    "template",
-}
-
-
-@dataclass
-class _Element:
-    """A lightweight HTML element node."""
-
-    tag: str
-    attrs: dict[str, str]
-    children: list[_Element | str]
-
-
-class _TreeBuilder(HTMLParser):
-    """Build a lightweight DOM tree from an HTML fragment/document."""
-
-    def __init__(self) -> None:
-        """Initialize instance."""
-        super().__init__(convert_charrefs=True)
-        self.root = _Element("", {}, [])
-        self._stack: list[_Element] = [self.root]
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Handle starttag."""
-        attrs_dict = {k: (v if v is not None else "") for k, v in attrs}
-        node = _Element(tag.lower(), attrs_dict, [])
-        self._stack[-1].children.append(node)
-        if tag.lower() not in _VOID_TAGS:
-            self._stack.append(node)
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Handle startendtag."""
-        attrs_dict = {k: (v if v is not None else "") for k, v in attrs}
-        self._stack[-1].children.append(_Element(tag.lower(), attrs_dict, []))
-
-    def handle_endtag(self, tag: str) -> None:
-        """Handle endtag."""
-        tag = tag.lower()
-        for idx in range(len(self._stack) - 1, 0, -1):
-            if self._stack[idx].tag == tag:
-                del self._stack[idx:]
-                break
-
-    def handle_data(self, data: str) -> None:
-        """Handle data."""
-        if data:
-            self._stack[-1].children.append(data)
-
-    def handle_comment(self, data: str) -> None:
-        """Handle comment."""
-
-    def handle_entityref(self, name: str) -> None:
-        """Handle entityref."""
-        self._stack[-1].children.append(unescape(f"&{name};"))
-
-    def handle_charref(self, name: str) -> None:
-        """Handle charref."""
-        self._stack[-1].children.append(unescape(f"&#{name};"))
-
-
-def _find_first(node: _Element, tag: str) -> _Element | None:
-    """Find first matching element."""
-    if node.tag == tag:
-        return node
-    for child in node.children:
-        if isinstance(child, _Element):
-            found = _find_first(child, tag)
-            if found is not None:
-                return found
-    return None
-
-
-def _child_elements(
-    children: list[_Element | str], tag: str | None = None
-) -> list[_Element]:
-    """Return matching child elements."""
-    out = [c for c in children if isinstance(c, _Element)]
-    if tag is not None:
-        out = [c for c in out if c.tag == tag]
-    return out
-
-
-def _plain_text(node: _Element | str) -> str:
-    """Return plain text."""
-    if isinstance(node, str):
-        return node
-    if node.tag in _IGNORED_TAGS:
-        return ""
-    return "".join(_plain_text(c) for c in node.children)
-
-
-def _trim_rendered(s: str) -> str:
-    """Trim rendered output."""
-    return s.strip()
-
-
-def _render_inlines(children: list[_Element | str], mode: str = "body") -> str:
-    """Render inline content. ``mode``: body | heading | h6 | nobreak."""
-    out: list[str] = []
-    for node in children:
-        if isinstance(node, str):
-            out.append(_render_text_run(node, mode if mode != "h6" else "heading"))
-        else:
-            out.append(_render_inline_node(node, mode))
-    return "".join(out)
-
-
-def _render_inline_node(node: _Element, mode: str = "body") -> str:
-    """Render one inline node."""
-    tag = node.tag
-    if tag in _IGNORED_TAGS:
-        return ""
-    if tag in ("strong", "b"):
-        return r"\textbf{" + _render_inlines(node.children, mode) + "}"
-    if tag in ("em", "i"):
-        return r"\emph{" + _render_inlines(node.children, mode) + "}"
-    if tag == "u":
-        return r"\ul{" + _render_inlines(node.children, "nobreak") + "}"
-    if tag in ("s", "del", "strike"):
-        return r"\st{" + _render_inlines(node.children, "nobreak") + "}"
-    if tag == "mark":
-        return r"\markhl{" + _render_inlines(node.children, "nobreak") + "}"
-    if tag == "sup":
-        return r"\textsuperscript{" + _render_inlines(node.children, mode) + "}"
-    if tag == "sub":
-        return r"\textsubscript{" + _render_inlines(node.children, mode) + "}"
-    if tag == "code":
-        return _render_code_span(_plain_text(node), mode if mode != "h6" else "h6")
-    if tag == "br":
-        return r"\newline "
-    if tag == "img":
-        return _render_image(node)
-    if tag == "a":
-        return _render_link(node, mode)
-    if tag == "span":
-        return _render_span(node, mode)
-    if tag == "ruby":
-        return _render_ruby(node, mode)
-    if tag == "rt" or tag == "rp":
-        return ""
-    if tag == "kbd" or tag == "samp" or tag == "var":
-        return _render_inlines(node.children, mode)
-    if tag == "small":
-        return _render_inlines(node.children, mode)
-    if tag == "abbr":
-        return _render_inlines(node.children, mode)
-    if tag == "cite":
-        return r"\emph{" + _render_inlines(node.children, mode) + "}"
-    if tag == "q":
-        return '"' + _render_inlines(node.children, mode) + '"'
-    if tag == "figure":
-        return _render_figure(node)
-
-    return _render_inlines(node.children, mode)
-
-
-def _render_ruby(node: _Element, mode: str = "body") -> str:
-    """Render ruby."""
-    base_parts: list[str] = []
-    reading = ""
-    for child in node.children:
-        if isinstance(child, _Element) and child.tag == "rt":
-            reading = _plain_text(child).strip()
-        elif isinstance(child, _Element) and child.tag == "rp":
-            continue
-        else:
-            base_parts.append(_plain_text(child))
-    base = "".join(base_parts).strip()
-    if not reading:
-        return _render_inlines(node.children, mode)
-    return (
-        r"{\CJKfontspec{"
-        + _cjk_mono_fonts_ruby()
-        + r"}\ruby{"
-        + _latex_escape_chars(base)
-        + "}{"
-        + _latex_escape_chars(reading)
-        + "}}"
-    )
-
-
-_RUBY_CJK_FONT: str = DEFAULT_CJK_JP_FONT
-
-
-def _cjk_mono_fonts_ruby() -> str:
-    """Return ruby CJK font."""
-    return _RUBY_CJK_FONT
-
-
-def _set_ruby_cjk_font(name: str) -> None:
-    """Set ruby CJK font."""
-    global _RUBY_CJK_FONT
-    _RUBY_CJK_FONT = name
-
-
-def _render_span(node: _Element, mode: str = "body") -> str:
-    """Render span."""
-    classes = (node.attrs.get("class", "") or "").split()
-    lang = node.attrs.get("lang")
-    rt = node.attrs.get("rt")
-
-    if rt:
-        base = _plain_text(node).strip()
-        reading = rt
-        cjk_font = _cjk_mono_fonts_ruby()
-        return (
-            r"{\CJKfontspec{"
-            + cjk_font
-            + r"}\ruby{"
-            + _latex_escape_chars(base)
-            + "}{"
-            + _latex_escape_chars(reading)
-            + "}}"
-        )
-
-    if "task-check" in classes:
-        checked = node.attrs.get("data-checked") == "1"
-        return r"\checkboxchecked{}" if checked else r"\checkboxempty{}"
-
-    if "mark" in classes:
-        return r"\markhl{" + _render_inlines(node.children, "nobreak") + "}"
-
-    inner = _render_inlines(node.children, mode)
-    if lang and _is_cjk(lang):
-        key = lang_to_cjk_key(lang)
-        macro = CJK_FONT_MACROS.get(key, "cjkja")
-        open_token = "{" + "\\" + macro + "{"
-        if not inner.startswith(open_token):
-            inner = "{" + "\\" + macro + "{" + inner + "}}"
-
-    return inner
-
-
-def _render_link(node: _Element, mode: str = "body") -> str:
-    """Render link."""
-    inner = _render_inlines(node.children, mode)
-    url = node.attrs.get("href")
-    anchor_id = node.attrs.get("id") or node.attrs.get("name")
-    id_latex = ""
-    if anchor_id:
-        id_latex = r"\protect\phantomsection\label{" + anchor_id + "}"
-
-    if not url:
-        if anchor_id:
-            if inner:
-                return id_latex + inner
-            return id_latex + "{}"
-        return inner
-
-    lang = node.attrs.get("lang")
-    if lang and _is_cjk(lang):
-        key = lang_to_cjk_key(lang)
-        macro = CJK_FONT_MACROS.get(key, "cjkja")
-        open_token = "{" + "\\" + macro + "{"
-        if not inner.startswith(open_token):
-            inner = "{" + "\\" + macro + "{" + inner + "}}"
-
-    if url.startswith("#"):
-        target = url[1:]
-        link = r"\hyperref[" + target + "]{" + inner + "}"
-    else:
-        link_inner = inner
-        if url.startswith(("http://", "https://")):
-            suffix = r" \printlinkurl{" + escape_url(url) + "}"
-            link_inner = inner + suffix
-        link = r"\href{" + escape_url(url) + "}{" + link_inner + "}"
-
-    return id_latex + link
-
-
-def _render_figure(node: _Element) -> str:
-    """Render figure."""
-    imgs: list[_Element] = []
-
-    def scan(n: _Element) -> None:
-        """Scan nested elements."""
-        if n.tag == "img":
-            imgs.append(n)
-        for c in n.children:
-            if isinstance(c, _Element):
-                scan(c)
-
-    scan(node)
-    parts: list[str] = [r"\vspace{\markdownblockskip}", r"\noindent"]
-    if imgs:
-        parts.append("\n".join(_render_image(im) for im in imgs if _render_image(im)))
-    else:
-        parts.append(_render_inlines(node.children))
-    parts.append("\n")
-    caption_nodes = [c for c in _child_elements(node.children, "figcaption")]
-    caption = ""
-    if caption_nodes:
-        caption = _render_inlines(caption_nodes[0].children).strip()
-    if caption:
-        parts.append(
-            r"\par\vspace{-4pt}"
-            + "\n"
-            + r"{\itshape\fontsize{9.9pt}{11.88pt}\selectfont\color{muted} "
-            + caption
-            + "}"
-        )
-    parts.append("\n\\par\n\\vspace{\\markdownblockskip}\n")
-    return "".join(parts)
-
-
-_HEADING_CMDS: Final[Mapping[str, str]] = {
-    "h1": "section",
-    "h2": "subsection",
-    "h3": "subsubsection",
-    "h4": "paragraph",
-    "h5": "subparagraph",
-}
-
-
-def _render_heading(node: _Element, level: int) -> str:
-    """Render heading."""
-    cmd = _HEADING_CMDS[node.tag]
-    inner = _render_inlines(node.children, "heading").strip()
-    id_attr = node.attrs.get("id") or node.attrs.get("name")
-    label = r"\label{" + id_attr + "}" if id_attr else ""
-    if level == 2 and id_attr == "toc":
-        inner = r"\textit{" + inner + "}"
-    return "\n\\" + cmd + "{" + inner + "}" + label + "\n"
-
-
-def _render_h6_spaces_only(latex: str) -> str:
-    """Prepare H6 breaks at spaces."""
-    return _breaks_at_spaces_only(latex)
-
-
-def _render_paragraph(node: _Element) -> str:
-    """Render paragraph."""
-    classes = (node.attrs.get("class", "") or "").split()
-    id_attr = node.attrs.get("id") or node.attrs.get("name")
-    anchor = ""
-    if id_attr:
-        anchor = r"\protect\phantomsection\label{" + id_attr + "}{}"
-
-    if "h6" in classes:
-        body = _render_inlines(node.children, "h6").strip()
-        return (
-            "\n\n"
-            + anchor
-            + r"\markdownh6{"
-            + _render_h6_spaces_only(body)
-            + "}"
-            + "\n\n"
-        )
-
-    children = node.children
-    if any(isinstance(c, _Element) and c.tag == "figure" for c in children):
-        outputs: list[str] = []
-        buf: list[_Element | str] = []
-
-        def flush() -> None:
-            """Flush buffered content."""
-            if buf:
-                rendered = _render_inlines(list(buf)).strip()
-                if rendered:
-                    outputs.append("\n\n" + anchor + rendered + "\n\n")
-                buf.clear()
-
-        for child in children:
-            if isinstance(child, _Element) and child.tag == "figure":
-                flush()
-                outputs.append(_render_figure(child))
-            else:
-                buf.append(child)
-        flush()
-        return "".join(outputs)
-
-    inner = _render_inlines(children).strip()
-    if not inner:
-        return ""
-    return "\n\n" + anchor + inner + "\n\n"
-
-
-def _render_list(node: _Element, ordered: bool, nested: bool = False) -> str:
-    """Render list."""
-    env = "enumerate" if ordered else "itemize"
-    items = _child_elements(node.children, "li")
-    parts: list[str] = []
-    if not nested:
-        parts.append("\\vspace{\\markdownblockskip}\n")
-    parts.append(f"\\begin{{{env}}}\n")
-    for li in items:
-        parts.append(_render_li(li, ordered))
-    parts.append(f"\\end{{{env}}}\n")
-    if not nested:
-        parts.append("\\vspace{\\markdownblockskip}\n")
-    return "".join(parts)
-
-
-def _render_li(li: _Element, ordered: bool) -> str:
-    """Render li."""
-    id_attr = li.attrs.get("id") or li.attrs.get("name")
-    id_latex = r"\label{" + id_attr + "}" if id_attr else ""
-
-    outputs: list[str] = []
-    buf: list[_Element | str] = []
-
-    def flush() -> None:
-        """Flush buffered content."""
-        if buf:
-            rendered = _render_inlines(list(buf)).strip()
-            if rendered:
-                outputs.append(rendered)
-            buf.clear()
-
-    for child in li.children:
-        if isinstance(child, str):
-            buf.append(child)
-        elif child.tag in ("ul", "ol"):
-            flush()
-            outputs.append("\n" + _render_list(child, child.tag == "ol", nested=True))
-        elif child.tag == "p":
-            flush()
-            rendered = _render_inlines(child.children).strip()
-            if rendered:
-                outputs.append(rendered)
-        elif child.tag == "dl":
-            flush()
-            outputs.append(_render_definition_lists([child]))
-        elif child.tag == "blockquote":
-            flush()
-            outputs.append(_render_blockquote(child))
-        elif child.tag == "pre":
-            flush()
-            outputs.append(_render_code_block(child))
-        elif child.tag == "table":
-            flush()
-            outputs.append(_render_table(child))
-        elif child.tag == "figure":
-            flush()
-            outputs.append(_render_figure(child))
-        else:
-            buf.append(child)
-    flush()
-    body = "\n\n".join(part for part in outputs if part.strip())
-    return "\\item " + id_latex + body + "\n"
-
-
-def _render_blockquote(node: _Element) -> str:
-    """Render blockquote."""
-    inner = _render_blocks(list(node.children)).strip()
-    id_attr = node.attrs.get("id") or node.attrs.get("name")
-    anchor = r"\protect\phantomsection\label{" + id_attr + "}{}" if id_attr else ""
-    return (
-        "\n\\begin{quote}\n" + anchor + inner + "\n\\end{quote}\n\\vspace{-0.168pt}\n"
-    )
-
-
-def _render_code_block(node: _Element) -> str:
-    """Render a ``<pre>`` block (optionally preceded by a code-lang label)."""
-    code_nodes = _child_elements(node.children, "code")
-    if code_nodes:
-        code_text = "".join(_plain_text(c) for c in code_nodes)
-    else:
-        code_text = _plain_text(node)
-
-    code_text = code_text.removesuffix("\n")
-    return _code_box(code_text, None, None)
-
-
-def _code_box(code: str, title: str | None, lang: str | None) -> str:
-    """Emit a tcolorbox + Verbatim code block, optionally titled."""
-    options = [
-        "enhanced",
-        "colback=shadecolor",
-        "colframe=black",
-        "coltitle=white",
-        "colbacktitle=black",
-        "boxrule=0.4pt",
-        "arc=0pt",
-        "left=16pt",
-        "right=16pt",
-        "top=9pt",
-        "bottom=9pt",
-        "titlerule=0pt",
-        "before skip=" + ("-3.54pt" if title else "15.822pt"),
-        "after skip=9.522pt",
-        r"fonttitle=\fontsize{8.8pt}{10.56pt}\selectfont\ttfamily",
-    ]
-    if title:
-        options.extend(
-            [
-                "title={" + _latex_escape_chars(title) + "}",
-                r"attach boxed title to top right={xshift=-17pt,yshift=0pt}",
-                r"boxed title style={boxrule=0.4pt,arc=3pt,sharp corners=south,left=7.5pt,right=7.5pt,top=2.25pt,bottom=2.25pt,bottomrule=0pt,colback=black,colframe=black}",
-            ]
-        )
-    body = (
-        "\n\\begin{tcolorbox}["
-        + ",\n  ".join(options)
-        + "]\n"
-        + "\\begin{Verbatim}[frame=none, breaklines, breaksymbolleft={}, vspace=0pt]\n"
-        + code
-        + "\n\\end{Verbatim}\n\\end{tcolorbox}\n"
-    )
-    return _cjk_mono_wrap(body, strict_cjk_key(lang))
-
-
-def _render_table(node: _Element) -> str:
-    """Render a full-width HTML table as ``xltabular``."""
-    header_rows: list[list[_Element]] = []
-    body_rows: list[list[_Element]] = []
-    footer_rows: list[list[_Element]] = []
-
-    def collect(section_tag: str, out: list[list[_Element]]) -> None:
-        """Collect table rows."""
-        for section in _child_elements(node.children, section_tag):
-            for tr in _child_elements(section.children, "tr"):
-                cells = [
-                    c for c in _child_elements(tr.children) if c.tag in ("th", "td")
-                ]
-                if cells:
-                    out.append(cells)
-
-    for tr in _child_elements(node.children, "tr"):
-        cells = [c for c in _child_elements(tr.children) if c.tag in ("th", "td")]
-        if cells:
-            body_rows.append(cells)
-
-    if node.tag == "table":
-        collect("thead", header_rows)
-        collect("tbody", body_rows)
-        collect("tfoot", footer_rows)
-
-    all_rows = header_rows + body_rows + footer_rows
-    if not all_rows:
-        return ""
-
-    col_count = max(len(row) for row in all_rows)
-
-    def render_cell(cell: _Element, header: bool = False) -> str:
-        """Render one table cell."""
-        content = _render_inlines(cell.children).strip()
-        return content
-
-    rendered_rows: list[list[str]] = []
-    for row in header_rows:
-        rendered_rows.append([render_cell(c, True) for c in row])
-    rendered_head_n = len(rendered_rows)
-    rendered_body: list[list[str]] = [
-        [render_cell(c) for c in row] for row in body_rows
-    ]
-    rendered_foot: list[list[str]] = [
-        [render_cell(c) for c in row] for row in footer_rows
-    ]
-
-    def cell_align(cell: _Element | None) -> str:
-        """Return cell alignment."""
-        if cell is None:
-            return "l"
-        style = cell.attrs.get("style", "") or ""
-        m = re.search(r"text-align\s*:\s*(left|center|right)", style, re.IGNORECASE)
-        if m:
-            val = m.group(1).lower()
-            return {"left": "l", "center": "c", "right": "r"}[val]
-        attr = (cell.attrs.get("align") or "").lower()
-        if attr in ("center", "c"):
-            return "c"
-        if attr in ("right", "r"):
-            return "r"
-        return "l"
-
-    aligns = ["l"] * col_count
-    source_row = (header_rows or body_rows or [[]])[0]
-    for idx, cell in enumerate(source_row[:col_count]):
-        aligns[idx] = cell_align(cell)
-    if header_rows:
-        for idx in range(min(len(header_rows[0]), col_count)):
-            a = cell_align(header_rows[0][idx])
-            if a != "l":
-                aligns[idx] = a
-
-    xchar = {"c": "C", "r": "R", "l": "L"}
-    colspecs = ["|" + xchar[aligns[i]] for i in range(col_count)] + ["|"]
-    colspec = "".join(colspecs)
-    begin = "\\begin{xltabular}{\\linewidth}{" + colspec + "}"
-    end = "\\end{xltabular}"
-
-    out: list[str] = [begin]
-
-    def pad(row: list[str]) -> list[str]:
-        """Pad row to column count."""
-        return row + [""] * (col_count - len(row))
-
-    if rendered_head_n:
-        for i, rendered in enumerate(rendered_rows[:rendered_head_n]):
-            pre = "\\hline\\rowcolor{black}" if i == 0 else ""
-            cells = pad(rendered)[:col_count]
-            cells = [r"\textcolor{white}{\bfseries " + c + "}" for c in cells]
-            out.append(pre + " & ".join(cells) + r" \\")
-        out.append("\\hline\\endhead")
-
-    if rendered_foot:
-        for rendered in rendered_foot:
-            cells = pad(rendered)[:col_count]
-            cells = [r"\textit{" + c + "}" if c else "" for c in cells]
-            out.append("\\hline\\rowcolor{shadecolor}" + " & ".join(cells) + r" \\")
-        out.append("\\hline\\endlastfoot")
-
-    for i, rendered in enumerate(rendered_body):
-        pre = "" if i == 0 and rendered_head_n else "\\hline "
-        cells = pad(rendered)[:col_count]
-        out.append(pre + " & ".join(cells) + r" \\")
-
-    if not rendered_foot and out:
-        out[-1] = out[-1] + r"\hline"
-    out.append(end)
-    return (
-        "\n\\vspace{\\markdownblockskip}"
-        + "\n".join(out)
-        + "\n\\vspace{\\markdownblockskip}\n"
-    )
-
-
-def _render_code_lang_block(label: str, code: str, lang: str | None = None) -> str:
-    """Render a ``div.code-lang`` + following code block."""
-    effective_lang = lang
-    if not effective_lang:
-        n = label.replace("/", "")
-        if n:
-            effective_lang = n
-    return _code_box(code, label or None, effective_lang)
-
-
-def _render_definition_lists(dl_nodes: Sequence[_Element]) -> str:
-    """Render one or more adjacent ``<dl>`` blocks (merged), ported layout."""
-    items: list[tuple[list[_Element | str], list[list[_Element | str]]]] = []
-
-    for dl in dl_nodes:
-        current_term: list[_Element | str] | None = None
-        current_defs: list[list[_Element | str]] = []
-
-        def close_item() -> None:
-            """Close current definition item."""
-            nonlocal current_term, current_defs
-            if current_term is not None:
-                items.append((list(current_term), [list(d) for d in current_defs]))
-            current_term = None
-            current_defs = []
-
-        for child in dl.children:
-            if isinstance(child, _Element) and child.tag == "dt":
-                close_item()
-                current_term = list(child.children)
-                current_defs = []
-            elif isinstance(child, _Element) and child.tag == "dd":
-                if current_term is None:
-                    current_term = []
-                current_defs.append(list(child.children))
-            elif (isinstance(child, _Element) and child.tag in ("p",)) or (
-                isinstance(child, str) and not child.strip()
-            ):
-                pass
-        close_item()
-
-    if not items:
-        return ""
-
-    def render_def_content(def_children: list[_Element | str]) -> str:
-        """Render definition content."""
-        parts: list[str] = []
-        for blk in def_children:
-            if isinstance(blk, str):
-                if blk.strip():
-                    parts.append(_render_inlines([blk]))
-            elif blk.tag == "p":
-                parts.append(_render_inlines(blk.children))
-            else:
-                rendered = _render_inlines(blk.children if blk.children else [])
-                if rendered.strip():
-                    parts.append(rendered)
-        return " ".join(part for part in parts if part.strip())
-
-    chunks: list[str] = []
-    head_defs = ""
-
-    def render_defs(defs: list[list[_Element | str]]) -> str:
-        """Render definitions."""
-        rendered_defs = [
-            r"\hspace*{1.5em}{\itshape " + render_def_content(d) + r"}\par"
-            for d in defs
-        ]
-        return " ".join(rendered_defs)
-
-    for idx, (term_children, defs) in enumerate(items):
-        term = _render_inlines(term_children).strip()
-        rendered = render_defs(defs)
-        if idx == 0:
-            chunks.insert(0, r"\textbf{" + term + r"}\par")
-            head_defs = rendered
-        else:
-            chunks.append(r"\textbf{" + term + r"}\par" + rendered)
-
-    if len(chunks) == 1:
-        return (
-            r"\vspace{\markdownblockskip}"
-            + chunks[0]
-            + r"\begingroup "
-            + head_defs
-            + r"\endgroup\vspace{\markdownblockskip}"
-        )
-    return (
-        r"\vspace{\markdownblockskip}"
-        + chunks[0]
-        + r"\begingroup "
-        + head_defs
-        + " "
-        + " ".join(chunks[1:])
-        + r"\endgroup\vspace{\markdownblockskip}"
-    )
-
-
-def _render_blocks(children: list[_Element | str]) -> str:
-    """Render a sequence of block-level nodes into LaTeX."""
-    outputs: list[str] = []
-    i = 0
-    n = len(children)
-    while i < n:
-        node = children[i]
-        if isinstance(node, str):
-            if node.strip():
-                outputs.append(_render_inlines([node]))
-            i += 1
-            continue
-
-        tag = node.tag
-        if tag in _IGNORED_TAGS:
-            i += 1
-            continue
-
-        if tag in ("h1", "h2", "h3", "h4", "h5"):
-            outputs.append(_render_heading(node, int(tag[1])))
-            i += 1
-            continue
-        if tag == "h6":
-            id_attr = node.attrs.get("id") or node.attrs.get("name")
-            if id_attr:
-                outputs.append(r"\protect\phantomsection\label{" + id_attr + "}{}")
-            body = _render_inlines(node.children, "h6").strip()
-            outputs.append(r"\markdownh6{" + _render_h6_spaces_only(body) + "}")
-            i += 1
-            continue
-        if tag == "p":
-            outputs.append(_render_paragraph(node))
-            i += 1
-            continue
-        if tag == "hr":
-            outputs.append(
-                "\n\\vspace{\\markdownblockskip}\\noindent\\rule{\\linewidth}{1.2pt}\\par\\vspace{\\markdownblockskip}\n"
-            )
-            i += 1
-            continue
-        if tag == "blockquote":
-            outputs.append(_render_blockquote(node))
-            i += 1
-            continue
-        if tag in ("ul", "ol"):
-            outputs.append(_render_list(node, ordered=(tag == "ol")))
-            i += 1
-            continue
-        if tag == "dl":
-            group = [node]
-            j = i + 1
-            while j < n:
-                nxt = children[j]
-                if isinstance(nxt, _Element) and nxt.tag == "dl":
-                    group.append(nxt)
-                    j += 1
-                elif isinstance(nxt, str) and not nxt.strip():
-                    j += 1
-                else:
-                    break
-            outputs.append(_render_definition_lists(group))
-            i = j
-            continue
-        if tag == "pre":
-            outputs.append(_render_code_block(node))
-            i += 1
-            continue
-        if tag == "table":
-            outputs.append(_render_table(node))
-            i += 1
-            continue
-        if tag == "figure":
-            outputs.append(_render_figure(node))
-            i += 1
-            continue
-        if tag == "figcaption":
-            outputs.append(r"{\itshape " + _render_inlines(node.children).strip() + "}")
-            i += 1
-            continue
-        if tag == "div":
-            classes = (node.attrs.get("class", "") or "").split()
-            if "code-lang" in classes:
-                label = _plain_text(node).strip()
-
-                nxt = children[i + 1] if i + 1 < n else None
-
-                j = i + 1
-                while (
-                    j < n and isinstance(children[j], str) and not children[j].strip()
-                ):
-                    j += 1
-                nxt = children[j] if j < n else None
-                if isinstance(nxt, _Element) and nxt.tag == "pre":
-                    code_nodes = _child_elements(nxt.children, "code")
-                    code_text = (
-                        "".join(_plain_text(c) for c in code_nodes)
-                        if code_nodes
-                        else _plain_text(nxt)
-                    )
-                    code_text = code_text.removesuffix("\n")
-
-                    code_lang = None
-                    if code_nodes:
-                        code_lang = (
-                            code_nodes[0]
-                            .attrs.get("class", "")
-                            .replace("language-", "")
-                            or None
-                        )
-                    outputs.append(_render_code_lang_block(label, code_text, code_lang))
-                    i = j + 1
-                    continue
-                if label:
-                    outputs.append(
-                        r"\noindent{\small\texttt{"
-                        + _latex_escape_chars(label)
-                        + r"}}\par"
-                    )
-                    i += 1
-                    continue
-            if "footnotes" in classes or classes == ["footnotes"]:
-                outputs.append(_render_blocks(list(node.children)))
-                i += 1
-                continue
-
-            outputs.append(_render_blocks(list(node.children)))
-            i += 1
-            continue
-        if tag in ("section", "article", "main", "header", "footer", "aside"):
-            outputs.append(_render_blocks(list(node.children)))
-            i += 1
-            continue
-        if tag in (
-            "span",
-            "a",
-            "em",
-            "strong",
-            "b",
-            "i",
-            "code",
-            "mark",
-            "sup",
-            "sub",
-            "u",
-            "s",
-        ):
-            outputs.append(_render_inlines([node]))
-            i += 1
-            continue
-        if tag == "img":
-            outputs.append(r"\noindent" + _render_image(node))
-            i += 1
-            continue
-
-        if any(
-            isinstance(c, _Element) and c.tag in _HEADING_CMDS for c in node.children
-        ):
-            outputs.append(_render_blocks(list(node.children)))
-        else:
-            inner = _render_inlines(list(node.children)).strip()
-            if inner:
-                outputs.append(inner)
-        i += 1
-    return "\n".join(part for part in outputs if part.strip())
-
-
-def _html_to_latex_body(html_doc: str) -> str:
-    """Convert an HTML document/fragment into a LaTeX body via the parser."""
-    parser = _TreeBuilder()
-    parser.feed(html_doc)
-    parser.close()
-    root = parser.root
-    body = _find_first(root, "body") or root
-    return _render_blocks(list(body.children))
-
-
-def _html_to_latex(html_doc: str) -> str:
-    """Return html to latex."""
-    return _html_to_latex_body(html_doc)
-
-
-_XELATEX_ERROR_RE: Final[re.Pattern[str]] = re.compile(r"^!", re.MULTILINE)
-
-
-def _find_xelatex() -> str:
-    """Locate the ``xelatex`` binary or raise a clear error."""
-    found = shutil.which("xelatex")
-    if not found:
-        raise RuntimeError(
-            "xelatex was not found on PATH; install XeLaTeX (TeX Live) "
-            "with fontspec, xeCJK, mdframed, fvextra, titlesec, longtable, "
-            "xltabular, colortbl, ruby, soul, framed, fancyhdr, lastpage, "
-            "geometry, hyperref and ragged2e, plus the Noto and Symbola fonts."
-        )
-    return found
-
-
-def _latex_to_pdf(tex_path: str, pdf_path: str) -> None:
-    """Compile ``tex_path`` with XeLaTeX (twice) and move the PDF to ``pdf_path``."""
-    xelatex = _find_xelatex()
-    workdir = os.path.dirname(os.path.abspath(tex_path)) or "."
-    base, _ = os.path.splitext(os.path.basename(tex_path))
-    generated = os.path.join(workdir, base + ".pdf")
-
-    last_output = ""
-    for _ in range(2):
-        result = subprocess.run(
-            [
-                xelatex,
-                "-interaction=nonstopmode",
-                "-halt-on-error",
-                os.path.abspath(tex_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=workdir,
-        )
-        last_output = (result.stdout or "") + (result.stderr or "")
-        if result.returncode != 0:
-            log_path = os.path.join(workdir, base + ".log")
-            log_text = ""
-            if os.path.exists(log_path):
-                with open(log_path, encoding="utf-8", errors="replace") as f:
-                    log_text = f.read()
-            msg = last_output.strip() or log_text.strip() or "compilation failed"
-
-            errors = [ln for ln in log_text.splitlines() if ln.startswith("!")]
-            if errors:
-                context = "\n".join(errors[:10])
-                msg = context + "\n---\n" + msg[-2000:]
-            raise RuntimeError(f"xelatex failed: {msg[-4000:]}")
-
-    if not os.path.exists(generated):
-        raise RuntimeError(
-            "xelatex did not produce a PDF output; log tail:\n" + last_output[-3000:]
-        )
-    out_abs = os.path.abspath(pdf_path)
-    out_dir = os.path.dirname(out_abs)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    shutil.move(generated, out_abs)
-
-
-def _render_document_body(body_html: str, lang: str, config: FontConfig) -> str:
-    """Render document body."""
-    return _html_to_latex_body(body_html)
-
-
-def _set_ruby_cjk_font(name: str) -> None:
-    """Set ruby CJK font."""
-    global _RUBY_CJK_FONT
-    _RUBY_CJK_FONT = name
+def _extract_lang(html: str) -> str | None:
+    """Read the ``lang`` attribute from the document's ``<html>`` tag, if present."""
+    match = _HTML_LANG_RE.search(html)
+    return match.group(1).strip() if match else None
+
+
+# ===========================================================================
+# Public API Gateways & Global Entry Points
+# ===========================================================================
 
 
 def convert(
@@ -2155,9 +1750,14 @@ def convert(
     symbol_font: str | None = None,
     page_layout: str | None = DEFAULT_PAGE_LAYOUT,
 ) -> bytes | None:
-    """Convert Markdown (or raw HTML) text into a compiled PDF."""
-    _geometry_options(page_layout)
+    """Convert Markdown (or raw HTML) text into a compiled PDF.
 
+    If ``output_path`` is given, the PDF is written there and ``None`` is
+    returned; otherwise the PDF bytes are returned directly.
+
+    ``page_layout`` is ``"portrait"`` (the default) or ``"landscape"`` and
+    selects the page orientation; an unknown value raises :class:`ValueError`.
+    """
     html_body = (
         markdown_text
         if _is_html(markdown_text)
@@ -2183,38 +1783,37 @@ def convert(
     if not metadata.lang:
         metadata = replace(metadata, lang=doc_lang)
 
-    _set_ruby_cjk_font(config.cjk.get(main_cjk_key, DEFAULT_CJK_JP_FONT))
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".html", delete=False, encoding="utf-8"
+    ) as f:
+        html_path = f.name
+        f.write(full_html)
 
-    body = _html_to_latex_body(full_html)
-
-    header = _make_latex_header(
-        config=config,
-        cjk_fonts=config.cjk,
-        main_cjk_key=main_cjk_key,
-        pdf_metadata=metadata,
-        page_layout=page_layout,
-    )
-    document = _make_latex_document(body, header, page_layout)
-
-    output_tmp_pdf: str | None = None
-    with tempfile.TemporaryDirectory(prefix="markdown2pdf_base_") as tmpdir:
-        tex_path = os.path.join(tmpdir, "document.tex")
-        with open(tex_path, "w", encoding="utf-8") as f:
-            f.write(document)
-
+    kwargs = {
+        "metadata": metadata,
+        "config": config,
+        "cjk_fonts": config.cjk,
+        "main_cjk_key": main_cjk_key,
+        "cwd": source_dir,
+        "page_layout": page_layout,
+    }
+    pdf_path: str | None = None
+    try:
         if output_path:
-            _latex_to_pdf(tex_path, output_path)
+            _pandoc_html_to_pdf(html_path, output_path, **kwargs)
             return None
 
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-            output_tmp_pdf = tmp.name
-        try:
-            _latex_to_pdf(tex_path, output_tmp_pdf)
-            with open(output_tmp_pdf, "rb") as pdf_file:
-                return pdf_file.read()
-        finally:
-            if output_tmp_pdf and os.path.exists(output_tmp_pdf):
-                os.unlink(output_tmp_pdf)
+            pdf_path = tmp.name
+
+        _pandoc_html_to_pdf(html_path, pdf_path, **kwargs)
+        with open(pdf_path, "rb") as pdf_file:
+            return pdf_file.read()
+    finally:
+        if os.path.exists(html_path):
+            os.unlink(html_path)
+        if output_path is None and pdf_path and os.path.exists(pdf_path):
+            os.unlink(pdf_path)
 
 
 def convert_file(
@@ -2230,8 +1829,11 @@ def convert_file(
     symbol_font: str | None = None,
     page_layout: str | None = DEFAULT_PAGE_LAYOUT,
 ) -> bytes | None:
-    """Read the file at ``input_path`` and convert its contents to a PDF."""
-    _geometry_options(page_layout)
+    """Read the file at ``input_path`` and convert its contents to a PDF.
+
+    Relative image paths are resolved against the input file's directory.
+    ``page_layout`` is forwarded to :func:`convert`.
+    """
     with open(input_path, encoding="utf-8") as f:
         text = f.read()
 
@@ -2248,32 +1850,3 @@ def convert_file(
         symbol_font=symbol_font,
         page_layout=page_layout,
     )
-
-
-__all__ = [
-    "CJK_DEFAULT_FONTS",
-    "CJK_DEFAULT_MONO_FONTS",
-    "CJK_FONT_KEYS",
-    "DEFAULT_CJK_JP_FONT",
-    "DEFAULT_CJK_KR_FONT",
-    "DEFAULT_CJK_ZH_CN_FONT",
-    "DEFAULT_CJK_ZH_HK_FONT",
-    "DEFAULT_CJK_ZH_TW_FONT",
-    "DEFAULT_HEAD_FONT",
-    "DEFAULT_MAIN_FONT",
-    "DEFAULT_MONO_FONT",
-    "DEFAULT_PAGE_LAYOUT",
-    "DEFAULT_SYMBOL_FONT",
-    "PAGE_LAYOUTS",
-    "PAGE_MARGIN_MM",
-    "PAGE_PAPER_FORMAT",
-    "DocumentMetadata",
-    "FontConfig",
-    "_geometry_options",
-    "_make_latex_header",
-    "_process_html",
-    "convert",
-    "convert_file",
-    "generate_css",
-    "generate_latex_preamble",
-]

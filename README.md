@@ -1,59 +1,45 @@
 # markdown2pdf-base
 
-Convert Markdown to PDF using [markdown2html5-base](https://github.com/nobus-1967/markdown2html5-base), pure `XeLaTeX`, no `pandoc` (since version 1.0.0). The generated PDF matches the HTML5 document rendered with `markdown2html5-base`'s built-in styles. See the package [README](./markdown2pdf-base/README.md) for the full documentation.
+Convert Markdown to PDF using [markdown2html5-base](https://github.com/nobus-1967/markdown2html5-base) and pandoc (xelatex).
 
-Version **1.0.0**.
+The generated PDF matches the HTML5 document rendered with `markdown2html5-base`'s built-in styles, so much of pandoc's own output is overridden. See the package [README](./markdown2pdf-base/README.md) for the full documentation.
 
 ## Features
 
-All `markdown2html5-base` 1.1.0 operations are supported:
+All `markdown2html5-base` 0.6.1 operations are supported:
 
 - Headings (H1–H6) with custom IDs, including TOC
-- Bold, italic, strikethrough, highlight, subscript, superscript, underline
+- Bold, italic, strikethrough, highlight, subscript, superscript, underline (an underscore inside a word is literal, so `my_module_name` keeps its underscores instead of being set as *mymodulename*)
 - Inline code and fenced code blocks
-- Links and images
-- Horizontal rules (`hr`)
+- Links and images (relative paths resolved automatically; link URLs keep underscores, asterisks and balanced parentheses, so the annotation points at the real target)
+- Horizontal rules
 - Unordered, ordered, nested, and task lists (checkboxes)
 - Blockquotes
-- Tables with alignment and footer (`thead` / `tbody` / `tfoot`)
-- Definition lists (`dl` / `dt` / `dd`)
+- Tables with alignment and footer (thead/tbody/tfoot)
+- Definition lists (dl/dt/dd)
 - Footnotes with back-references
-- Ruby annotations / furigana
-- Emoji and typography symbols (like `(c)` and `(tm)`)
+- Ruby annotations / furigana (`{日本語|にほんご}`)
+- Emoji shortcodes (`:rocket:`, `:heart:`, etc.)
+- Typography symbols (`(c)`, `(tm)`, `(r)`, `...`, `---`, `--`, `!=`, etc.)
 - Smart quotes
-- Hard line breaks
-- Hidden HTML comments
+- Hard line breaks (trailing `\` or two spaces)
+- Wrapping long strings (inline code and code blocks; in a heading only at spaces and word joiners)
+- HTML comments (`[comment]: #`)
 - Backslash escaping
-- CJK and symbols fonts
-- Portrait or landscape page
+- Uniform ragged-right alignment for headings, paragraphs, every list kind (including task lists) and blockquotes
+- Portrait or landscape page (`--page landscape`)
 
 Fonts for PDF output can be overridden, including the CJK fonts: see [Font Stacks Documentation](https://github.com/nobus-1967/fonts-stack-cjk/blob/main/Fonts.md) to choose suitable fonts.
 
-## Requirements
-
-- `Python` >=3.10
-- `XeLaTeX` (`TeX Live`; `xelatex` command)
-- `markdown2html5-base` >= 1.1.0
-- `Noto Fonts` (`Noto Serif CJK JP / SC / TC / HK / KR`, `Noto Sans Mono CJK JP / SC / TC / HK / KR`) and `Symbola`
-
-## Use
-
-```bash
-markdown2pdf-base input.md -o output.pdf
-markdown2pdf-base input.md -o output.pdf --page landscape
-markdown2pdf-base input.md -o output.pdf --page portrait
-markdown2pdf-base input.md -o output.pdf --lang ja
-cat input.md | markdown2pdf-base > output.pdf
-markdown2pdf-base -v       # or markdown2pdf-base --version
-```
-
-See the [package README](./markdown2pdf-base/README.md) for the full option list.
-
 ## How it works
 
-You can compare conversion results: the original [Markdown file](./test_page/Test_Page.md) → the [HTML5 file](./test_page/Test_Page.html) via `markdown2html5-base` → the [PDF file (portrait)](./test_page/Test_Page.pdf) and the [PDF file (landscape)](./test_page/Test_Page_Landscape.pdf) via `markdown2pdf-base`.
+You can compare conversion results: the original [Markdown file](./test_page/Test_Page.md) → the [HTML5 file](./test_page/Test_Page.html) via markdown2html5-base → the [PDF file (portrait)](./test_page/Test_Page.pdf) and the [PDF file (landscape)](./test_page/Test_Page_Landscape.pdf) via markdown2pdf-base.
 
-```bash
-markdown2pdf-base test_page/Test_Page.md -o test_page/Test_Page.pdf
-markdown2pdf-base test_page/Test_Page.md -o test_page/Test_Page_Landscape.pdf --page landscape
-```
+You can also check the result from the command line: `markdown2pdf-base input.md -o output.pdf`. Add `--page landscape` for a rotated page (portrait by default); see the [package README](./markdown2pdf-base/README.md) for the full option list.
+
+## Requirements
+
+- `markdown2html5-base` >= 0.6.1
+- `pandoc` with Lua filter support
+- `xelatex` (TeX Live)
+- `Noto` and `Symbola` fonts (see the [package README](./markdown2pdf-base/README.md) for details)
